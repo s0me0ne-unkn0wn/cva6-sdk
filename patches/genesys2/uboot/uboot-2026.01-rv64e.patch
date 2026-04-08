@@ -1,0 +1,705 @@
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -156,6 +156,15 @@
+ 	help
+ 	  Choose this option to target the RV64I base integer instruction set.
+ 
++config ARCH_RV64E
++	bool "RV64E"
++	select 64BIT
++	select SPL_64BIT if SPL
++	select PHYS_64BIT
++	help
++	  Choose this option to target the RV64E embedded base integer
++	  instruction set (16 registers, x0-x15 only).
++
+ endchoice
+ 
+ config FRAMEPOINTER
+--- a/arch/riscv/Makefile
++++ b/arch/riscv/Makefile
+@@ -7,6 +7,10 @@
+ 	ARCH_BASE = rv64im
+ 	ABI_BASE = lp64
+ endif
++ifeq ($(CONFIG_ARCH_RV64E),y)
++	ARCH_BASE = rv64em
++	ABI_BASE = lp64e
++endif
+ ifeq ($(CONFIG_ARCH_RV32I),y)
+ 	ARCH_BASE = rv32im
+ 	ABI_BASE = ilp32
+@@ -19,6 +23,7 @@
+ 		     $(CONFIG_RISCV_ISA_ZALRSC)),y)
+ 	ARCH_A = a
+ endif
++ifneq ($(CONFIG_ARCH_RV64E),y)
+ ifeq ($(CONFIG_RISCV_ISA_F),y)
+ 	ARCH_F = f
+ endif
+@@ -26,6 +31,7 @@
+ 	ARCH_D = d
+ 	ABI_D = d
+ endif
++endif
+ ifeq ($(CONFIG_RISCV_ISA_C),y)
+ 	ARCH_C = c
+ endif
+--- a/arch/riscv/cpu/mtrap.S
++++ b/arch/riscv/cpu/mtrap.S
+@@ -45,6 +45,28 @@
+ 	SREG x13, 13 * REGBYTES(sp)
+ 	SREG x14, 14 * REGBYTES(sp)
+ 	SREG x15, 15 * REGBYTES(sp)
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: x16-x31 do not exist. Zero their frame slots to keep the
++	 * 32-entry pt_regs layout compatible with the C structure.
++	 */
++	SREG x0, 16 * REGBYTES(sp)
++	SREG x0, 17 * REGBYTES(sp)
++	SREG x0, 18 * REGBYTES(sp)
++	SREG x0, 19 * REGBYTES(sp)
++	SREG x0, 20 * REGBYTES(sp)
++	SREG x0, 21 * REGBYTES(sp)
++	SREG x0, 22 * REGBYTES(sp)
++	SREG x0, 23 * REGBYTES(sp)
++	SREG x0, 24 * REGBYTES(sp)
++	SREG x0, 25 * REGBYTES(sp)
++	SREG x0, 26 * REGBYTES(sp)
++	SREG x0, 27 * REGBYTES(sp)
++	SREG x0, 28 * REGBYTES(sp)
++	SREG x0, 29 * REGBYTES(sp)
++	SREG x0, 30 * REGBYTES(sp)
++	SREG x0, 31 * REGBYTES(sp)
++#else
+ 	SREG x16, 16 * REGBYTES(sp)
+ 	SREG x17, 17 * REGBYTES(sp)
+ 	SREG x18, 18 * REGBYTES(sp)
+@@ -61,6 +83,7 @@
+ 	SREG x29, 29 * REGBYTES(sp)
+ 	SREG x30, 30 * REGBYTES(sp)
+ 	SREG x31, 31 * REGBYTES(sp)
++#endif
+ 	csrr a0, MODE_PREFIX(cause)
+ 	csrr a1, MODE_PREFIX(epc)
+ 	csrr a2, MODE_PREFIX(tval)
+@@ -82,6 +105,8 @@
+ 	LREG x13, 13 * REGBYTES(sp)
+ 	LREG x14, 14 * REGBYTES(sp)
+ 	LREG x15, 15 * REGBYTES(sp)
++#ifndef CONFIG_ARCH_RV64E
++	/* RV64E: x16-x31 do not exist, skip restore */
+ 	LREG x16, 16 * REGBYTES(sp)
+ 	LREG x17, 17 * REGBYTES(sp)
+ 	LREG x18, 18 * REGBYTES(sp)
+@@ -98,6 +123,7 @@
+ 	LREG x29, 29 * REGBYTES(sp)
+ 	LREG x30, 30 * REGBYTES(sp)
+ 	LREG x31, 31 * REGBYTES(sp)
++#endif
+ 	LREG x2,   2 * REGBYTES(sp)
+ 	addi sp, sp, 32 * REGBYTES
+ 	MODE_PREFIX(ret)
+--- a/arch/riscv/cpu/start.S
++++ b/arch/riscv/cpu/start.S
+@@ -151,8 +151,20 @@
+ 	 */
+ 	la	t0, hart_lottery
+ 	li	t1, 1
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: s2 (x18) does not exist. Use a5 for the amoswap result,
++	 * then immediately spill it to the stack so it survives across jal
++	 * calls. The stack is already set up at this point.
++	 */
++	amoswap.w a5, t1, 0(t0)
++	addi	sp, sp, -REGBYTES
++	SREG	a5, 0(sp)		/* save hart_lottery result on stack */
++	bnez	a5, wait_for_gd_init
++#else
+ 	amoswap.w s2, t1, 0(t0)
+ 	bnez	s2, wait_for_gd_init
++#endif
+ #else
+ 	/*
+ 	 * FIXME: gp is set before it is initialized. If an XIP U-Boot ever
+@@ -207,16 +219,27 @@
+ 	 * Continue on hart lottery winner, others branch to
+ 	 * secondary_hart_loop.
+ 	 */
++#ifdef CONFIG_ARCH_RV64E
++	LREG	a5, 0(sp)		/* reload hart_lottery result from stack */
++	addi	sp, sp, REGBYTES	/* pop the slot */
++	bnez	a5, secondary_hart_loop
++#else
+ 	bnez	s2, secondary_hart_loop
+ #endif
++#endif
+ 
+ #ifdef CONFIG_DEBUG_UART
+ 	jal	debug_uart_init
+ #endif
+ 
+ 	mv	a0, zero		/* a0 <-- boot_flags = 0 */
++#ifdef CONFIG_ARCH_RV64E
++	la	t0, board_init_f
++	jalr	t0			/* jump to board_init_f() */
++#else
+ 	la	t5, board_init_f
+ 	jalr	t5			/* jump to board_init_f() */
++#endif
+ 
+ #ifdef CONFIG_XPL_BUILD
+ spl_clear_bss:
+@@ -281,6 +304,161 @@
+  */
+ .globl relocate_code
+ relocate_code:
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E register plan:
++	 *   s0 = addr_sp   (callee-saved across jal)
++	 *   s1 = addr_gd   (callee-saved across jal)
++	 *   stack[0]          = addr_dest
++	 *   stack[REGBYTES]   = reloc_offset
++	 *
++	 * In relocation loops (no calls, a-regs are free temporaries):
++	 *   a3 = reloc_offset  (replaces t6)
++	 *   a4 = scratch       (replaces t5)
++	 *   a5 = dyn_sym_base  (replaces t4)
++	 *   a0 = scratch       (replaces t3)
++	 *   a1 = sym entry ptr (replaces s5)
++	 */
++	mv	s0, a0			/* save addr_sp */
++	mv	s1, a1			/* save addr of gd */
++	/* set up stack, then allocate frame for addr_dest + reloc_offset */
++#if CONFIG_IS_ENABLED(SMP)
++	slli	t0, tp, CONFIG_STACK_SIZE_SHIFT
++	sub	sp, s0, t0
++	addi	sp, sp, -(2 * REGBYTES)
++#else
++	mv	sp, s0
++	addi	sp, sp, -(2 * REGBYTES)
++#endif
++	SREG	a2, 0(sp)		/* stack[0] = addr_dest */
++
++	la	t0, _start
++	sub	a3, a2, t0		/* a3 = relocation offset */
++	SREG	a3, REGBYTES(sp)	/* stack[REGBYTES] = reloc_offset */
++	beq	t0, a2, clear_bss	/* skip relocation */
++
++	mv	t1, a2			/* t1 <- scratch for copy_loop */
++	la	t2, __bss_start		/* t2 <- source end address */
++
++copy_loop:
++	LREG	a4, 0(t0)
++	addi	t0, t0, REGBYTES
++	SREG	a4, 0(t1)
++	addi	t1, t1, REGBYTES
++	blt	t0, t2, copy_loop
++
++/*
++ * Update dynamic relocations after board_init_f
++ */
++fix_rela_dyn:
++	la	t1, __rel_dyn_start
++	la	t2, __rel_dyn_end
++	beq	t1, t2, clear_bss
++	add	t1, t1, a3		/* t1 <- rela_dyn_start in RAM */
++	add	t2, t2, a3		/* t2 <- rela_dyn_end in RAM */
++
++6:
++	LREG	a4, REGBYTES(t1)	/* a4 <-- relocation info:type */
++	li	a0, R_RISCV_RELATIVE	/* reloc type R_RISCV_RELATIVE */
++	bne	a4, a0, 8f		/* skip non-RISCV_RELOC entries */
++	LREG	a0, 0(t1)
++	LREG	a4, (REGBYTES * 2)(t1)	/* a4 <-- addend */
++	add	a4, a4, a3		/* a4 <-- location to fix up in RAM */
++	add	a0, a0, a3		/* a0 <-- location to fix up in RAM */
++	SREG	a4, 0(a0)
++	j	10f
++
++8:
++	la	a5, __dyn_sym_start
++	add	a5, a5, a3
++
++9:
++	srli	t0, a4, SYM_INDEX	/* t0 <--- sym table index */
++	andi	a4, a4, 0xFF		/* a4 <--- relocation type */
++	li	a0, RELOC_TYPE
++	bne	a4, a0, 10f		/* skip non-addend entries */
++
++	LREG	a0, 0(t1)
++	li	a4, SYM_SIZE
++	mul	t0, t0, a4
++	add	a1, a5, t0		/* a1 = sym entry (replaces s5) */
++	LREG	t0, (REGBYTES * 2)(t1)	/* t0 <-- addend */
++	LREG	a4, REGBYTES(a1)
++	add	a4, a4, t0
++	add	a4, a4, a3		/* a4 <-- location to fix up in RAM */
++	add	a0, a0, a3		/* a0 <-- location to fix up in RAM */
++	SREG	a4, 0(a0)
++10:
++	addi	t1, t1, (REGBYTES * 3)
++	blt	t1, t2, 6b
++
++/*
++ * trap update
++ */
++	la	t0, trap_entry
++	add	t0, t0, a3
++	csrw	MODE_PREFIX(tvec), t0
++
++clear_bss:
++	LREG	a3, REGBYTES(sp)	/* reload reloc_offset */
++	la	t0, __bss_start		/* t0 <- rel __bss_start in FLASH */
++	add	t0, t0, a3		/* t0 <- rel __bss_start in RAM */
++	la	t1, __bss_end		/* t1 <- rel __bss_end in FLASH */
++	add	t1, t1, a3		/* t1 <- rel __bss_end in RAM */
++	beq	t0, t1, relocate_secondary_harts
++
++clbss_l:
++	SREG	zero, 0(t0)		/* clear loop... */
++	addi	t0, t0, REGBYTES
++	blt	t0, t1, clbss_l
++
++relocate_secondary_harts:
++#if CONFIG_IS_ENABLED(SMP)
++	LREG	a3, REGBYTES(sp)	/* reload reloc_offset */
++	/* send relocation IPI */
++	la	t0, secondary_hart_relocate
++	add	a0, t0, a3
++
++	/* reloc_offset is on the stack -- survives the jal */
++	mv	a1, s0			/* addr_sp */
++	mv	a2, s1			/* addr_gd */
++	mv	a3, zero
++	jal	smp_call_function
++
++	/* hang if relocation of secondary harts has failed */
++	beqz	a0, 1f
++	mv	a1, a0
++	la	a0, secondary_harts_relocation_error
++	jal	printf
++	jal	hang
++1:
++#endif
++
++/*
++ * We are done. Do not return, instead branch to second part of board
++ * initialization, now running from RAM.
++ */
++call_board_init_r:
++	jal	invalidate_icache_all
++	jal	flush_dcache_all
++	LREG	a3, REGBYTES(sp)	/* reload reloc_offset */
++	la	t0, board_init_r	/* offset of board_init_r() */
++	add	t0, t0, a3		/* real address of board_init_r() */
++/*
++ * setup parameters for board_init_r
++ */
++	mv	a0, s1			/* gd_t (was s3) */
++	LREG	a1, 0(sp)		/* dest_addr (was s4, from stack) */
++	addi	sp, sp, (2 * REGBYTES)	/* pop our frame */
++	mv	s0, zero		/* fp == NULL */
++
++/*
++ * jump to it ...
++ */
++	jr	t0			/* jump to board_init_r() */
++
++#else /* !CONFIG_ARCH_RV64E -- standard 32-register version */
++
+ 	mv	s2, a0			/* save addr_sp */
+ 	mv	s3, a1			/* save addr of gd */
+ 	mv	s4, a2			/* save addr of destination */
+@@ -420,6 +598,7 @@
+  * jump to it ...
+  */
+ 	jr	t4			/* jump to board_init_r() */
++#endif /* CONFIG_ARCH_RV64E */
+ #endif /* !defined(CONFIG_XPL_BUILD) */
+ 
+ #if CONFIG_IS_ENABLED(SMP)
+--- a/arch/riscv/lib/sbi.c
++++ b/arch/riscv/lib/sbi.c
+@@ -24,12 +24,23 @@
+ 	register uintptr_t a3 asm ("a3") = (uintptr_t)(arg3);
+ 	register uintptr_t a4 asm ("a4") = (uintptr_t)(arg4);
+ 	register uintptr_t a5 asm ("a5") = (uintptr_t)(arg5);
++#ifdef CONFIG_ARCH_RV64E
++	/* RV64E: EXT in t0, FID in t1 (a6/a7 don't exist) */
++	register uintptr_t t0r asm ("t0") = (uintptr_t)(ext);
++	register uintptr_t t1r asm ("t1") = (uintptr_t)(fid);
++	asm volatile ("ecall"
++		      : "+r" (a0), "+r" (a1)
++		      : "r" (a2), "r" (a3), "r" (a4), "r" (a5),
++			"r" (t0r), "r" (t1r)
++		      : "memory");
++#else
+ 	register uintptr_t a6 asm ("a6") = (uintptr_t)(fid);
+ 	register uintptr_t a7 asm ("a7") = (uintptr_t)(ext);
+ 	asm volatile ("ecall"
+ 		      : "+r" (a0), "+r" (a1)
+ 		      : "r" (a2), "r" (a3), "r" (a4), "r" (a5), "r" (a6), "r" (a7)
+ 		      : "memory");
++#endif
+ 	ret.error = a0;
+ 	ret.value = a1;
+ 
+--- a/arch/riscv/lib/setjmp.S
++++ b/arch/riscv/lib/setjmp.S
+@@ -6,7 +6,7 @@
+ #include <config.h>
+ #include <linux/linkage.h>
+ 
+-#ifdef CONFIG_ARCH_RV64I
++#if defined(CONFIG_ARCH_RV64I) || defined(CONFIG_ARCH_RV64E)
+ #define STORE_IDX(reg, idx)	sd reg, (idx*8)(a0)
+ #define LOAD_IDX(reg, idx)	ld reg, (idx*8)(a0)
+ #else
+@@ -19,6 +19,7 @@
+ 	/* Preserve all callee-saved registers and the SP */
+ 	STORE_IDX(s0, 0)
+ 	STORE_IDX(s1, 1)
++#ifndef CONFIG_ARCH_RV64E
+ 	STORE_IDX(s2, 2)
+ 	STORE_IDX(s3, 3)
+ 	STORE_IDX(s4, 4)
+@@ -29,6 +30,7 @@
+ 	STORE_IDX(s9, 9)
+ 	STORE_IDX(s10, 10)
+ 	STORE_IDX(s11, 11)
++#endif
+ 	STORE_IDX(ra, 12)
+ 	STORE_IDX(sp, 13)
+ 	li  a0, 0
+@@ -40,6 +42,7 @@
+ ENTRY(longjmp)
+ 	LOAD_IDX(s0, 0)
+ 	LOAD_IDX(s1, 1)
++#ifndef CONFIG_ARCH_RV64E
+ 	LOAD_IDX(s2, 2)
+ 	LOAD_IDX(s3, 3)
+ 	LOAD_IDX(s4, 4)
+@@ -50,6 +53,7 @@
+ 	LOAD_IDX(s9, 9)
+ 	LOAD_IDX(s10, 10)
+ 	LOAD_IDX(s11, 11)
++#endif
+ 	LOAD_IDX(ra, 12)
+ 	LOAD_IDX(sp, 13)
+ 
+--- a/arch/riscv/lib/memcpy.S
++++ b/arch/riscv/lib/memcpy.S
+@@ -11,7 +11,11 @@
+ WEAK(memcpy)
+ 	beq	a0, a1, .copy_end
+ 	/* Save for return value */
++#ifdef CONFIG_ARCH_RV64E
++	mv	t1, a0
++#else
+ 	mv	t6, a0
++#endif
+ 
+ 	/*
+ 	 * Register allocation for code below:
+@@ -54,6 +58,29 @@
+ 	andi	a3, a1, SZREG-1
+ 	bnez	a3, .Lmisaligned_word_copy
+ 
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: 4-word unrolled aligned copy using only a3, a4, a5, t2.
++	 * Registers x16-x31 do not exist in RV64E.
++	 */
++	addi	t0, t0, -(4*SZREG-1)
++	bgeu	a0, t0, 2f
++1:
++	REG_L	a3,        0(a1)
++	REG_L	a4,    SZREG(a1)
++	REG_L	a5,  2*SZREG(a1)
++	REG_L	t2,  3*SZREG(a1)
++	REG_S	a3,        0(a0)
++	REG_S	a4,    SZREG(a0)
++	REG_S	a5,  2*SZREG(a0)
++	REG_S	t2,  3*SZREG(a0)
++	addi	a1, a1, 4*SZREG
++	addi	a0, a0, 4*SZREG
++	bltu	a0, t0, 1b
++2:
++	/* Post-loop: restore t0 for single-word and byte loops */
++	addi	t0, t0, 3*SZREG
++#else /* !CONFIG_ARCH_RV64E */
+ 	/* Unrolled wordwise copy */
+ 	addi	t0, t0, -(16*SZREG-1)
+ 	bgeu	a0, t0, 2f
+@@ -96,6 +123,7 @@
+ 2:
+ 	/* Post-loop increment by 16*SZREG-1 and pre-loop decrement by SZREG-1 */
+ 	addi	t0, t0, 15*SZREG
++#endif /* CONFIG_ARCH_RV64E */
+ 
+ 	/* Wordwise copy */
+ 	bgeu	a0, t0, 2f
+@@ -121,7 +149,11 @@
+ 	bne	a0, t0, 1b
+ 2:
+ 
++#ifdef CONFIG_ARCH_RV64E
++	mv	a0, t1
++#else
+ 	mv	a0, t6
++#endif
+ .copy_end:
+ 	ret
+ 
+@@ -134,6 +166,17 @@
+ #endif
+ 
+ .Lmisaligned_word_copy:
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: misaligned copy falls back to byte-by-byte.
++	 * The shift-based word copy requires t3/t4 (x28/x29) which
++	 * do not exist in RV64E.
++	 *
++	 * t0 is already the correct end address — do NOT adjust it
++	 * for the word loop we are skipping.
++	 */
++	j	.Lbyte_copy_tail
++#else /* !CONFIG_ARCH_RV64E */
+ 	/*
+ 	 * Misaligned word-wise copy.
+ 	 * For misaligned copy we still perform word-wise copy, but we need to
+@@ -166,4 +209,5 @@
+ 	add	a1, a1, a3
+ 
+ 	j	.Lbyte_copy_tail
++#endif /* CONFIG_ARCH_RV64E */
+ END(__memcpy)
+--- a/arch/riscv/lib/memmove.S
++++ b/arch/riscv/lib/memmove.S
+@@ -100,6 +100,17 @@
+ #endif
+ 
+ .Lmisaligned_word_copy:
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: misaligned backward copy falls back to byte-by-byte.
++	 * The shift-based word copy requires t3/t4 (x28/x29) which
++	 * do not exist in RV64E.
++	 *
++	 * t0 is already the correct start address — do NOT adjust it
++	 * for the word loop we are skipping.
++	 */
++	j	.Lbyte_copy_tail
++#else /* !CONFIG_ARCH_RV64E */
+ 	/*
+ 	 * Misaligned word-wise copy.
+ 	 * For misaligned copy we still perform word-wise copy, but we need to
+@@ -132,5 +143,6 @@
+ 	add	a1, a1, a3
+ 
+ 	j	.Lbyte_copy_tail
++#endif /* CONFIG_ARCH_RV64E */
+ 
+ END(__memmove)
+--- a/arch/riscv/lib/strcmp_zbb.S
++++ b/arch/riscv/lib/strcmp_zbb.S
+@@ -10,6 +10,34 @@
+ WEAK(strcmp)
+ .option push
+ .option arch,+zbb
++
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E byte-by-byte strcmp — registers x16-x31 do not exist.
++	 *
++	 * Returns
++	 *   a0 - comparison result, value like strcmp
++	 *
++	 * Parameters
++	 *   a0 - string1
++	 *   a1 - string2
++	 *
++	 * Clobbers
++	 *   t0, t1
++	 */
++	.p2align 3
++1:
++	lbu	t0, 0(a0)
++	lbu	t1, 0(a1)
++	addi	a0, a0, 1
++	addi	a1, a1, 1
++	bne	t0, t1, 2f
++	bnez	t0, 1b
++2:
++	sub	a0, t0, t1
++	ret
++
++#else /* !CONFIG_ARCH_RV64E */
+ 	/*
+ 	 * Returns
+ 	 *   a0 - comparison result, value like strcmp
+@@ -77,5 +105,7 @@
+ 4:
+ 	sub	a0, t0, t1
+ 	ret
++#endif /* CONFIG_ARCH_RV64E */
++
+ .option pop
+ END(__strcmp)
+--- a/arch/riscv/lib/strlen_zbb.S
++++ b/arch/riscv/lib/strlen_zbb.S
+@@ -18,6 +18,32 @@
+ WEAK(strlen)
+ .option push
+ .option arch,+zbb
++
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E byte-by-byte strlen — registers x16-x31 do not exist.
++	 *
++	 * Returns
++	 *   a0 - string length
++	 *
++	 * Parameters
++	 *   a0 - String to measure
++	 *
++	 * Clobbers
++	 *   t0, t1
++	 */
++	mv	t0, a0
++	.p2align 3
++1:
++	lbu	t1, 0(t0)
++	addi	t0, t0, 1
++	bnez	t1, 1b
++
++	sub	a0, t0, a0
++	addi	a0, a0, -1	/* don't count the NUL */
++	ret
++
++#else /* !CONFIG_ARCH_RV64E */
+ 	/*
+ 	 * Returns
+ 	 *   a0 - string length
+@@ -97,5 +123,7 @@
+ 	add	a0, a0, t1
+ 2:
+ 	ret
++#endif /* CONFIG_ARCH_RV64E */
++
+ .option pop
+ END(__strlen)
+--- a/arch/riscv/lib/strncmp_zbb.S
++++ b/arch/riscv/lib/strncmp_zbb.S
+@@ -10,6 +10,43 @@
+ WEAK(strncmp)
+ .option push
+ .option arch,+zbb
++
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E byte-by-byte strncmp — registers x16-x31 do not exist.
++	 *
++	 * Returns
++	 *   a0 - comparison result, like strncmp
++	 *
++	 * Parameters
++	 *   a0 - string1
++	 *   a1 - string2
++	 *   a2 - number of characters to compare
++	 *
++	 * Clobbers
++	 *   t0, t1, t2
++	 */
++	add	t2, a0, a2	/* t2 = end pointer */
++
++	.p2align 3
++1:
++	bge	a0, t2, 3f
++	lbu	t0, 0(a0)
++	lbu	t1, 0(a1)
++	addi	a0, a0, 1
++	addi	a1, a1, 1
++	bne	t0, t1, 2f
++	bnez	t0, 1b
++
++2:
++	sub	a0, t0, t1
++	ret
++
++3:
++	li	a0, 0
++	ret
++
++#else /* !CONFIG_ARCH_RV64E */
+ 	/*
+ 	 * Returns
+ 	 *   a0 - comparison result, like strncmp
+@@ -90,5 +127,7 @@
+ 5:
+ 	li	a0, 0
+ 	ret
++#endif /* CONFIG_ARCH_RV64E */
++
+ .option pop
+ END(__strncmp)
+--- a/lib/efi_loader/efi_helper.c
++++ b/lib/efi_loader/efi_helper.c
+@@ -60,7 +60,7 @@
+ #define BOOTEFI_NAME "BOOTIA32.EFI"
+ #elif defined(CONFIG_ARCH_RV32I)
+ #define BOOTEFI_NAME "BOOTRISCV32.EFI"
+-#elif defined(CONFIG_ARCH_RV64I)
++#elif defined(CONFIG_ARCH_RV64I) || defined(CONFIG_ARCH_RV64E)
+ #define BOOTEFI_NAME "BOOTRISCV64.EFI"
+ #else
+ #error Unsupported UEFI architecture
+@@ -92,7 +92,7 @@
+ 		return 0x7;
+ 	else if (IS_ENABLED(CONFIG_ARCH_RV32I))
+ 		return 0x19;
+-	else if (IS_ENABLED(CONFIG_ARCH_RV64I))
++	else if (IS_ENABLED(CONFIG_ARCH_RV64I) || IS_ENABLED(CONFIG_ARCH_RV64E))
+ 		return 0x1b;
+ 
+ 	return -EINVAL;
+--- a/arch/riscv/lib/fdt_fixup.c
++++ b/arch/riscv/lib/fdt_fixup.c
+@@ -120,13 +120,15 @@
+ #ifdef CONFIG_OF_BOARD_FIXUP
+ int board_fix_fdt(void *fdt)
+ {
+-	int err;
+-
+-	err = riscv_board_reserved_mem_fixup(fdt);
+-	if (err < 0) {
+-		log_err("failed to fixup DT for reserved memory: %d\n", err);
+-		return err;
+-	}
++	/*
++	 * Skip early reserved memory fixup entirely. The in-place
++	 * fdt_open_into() in riscv_fdt_copy_resv_mem_node() corrupts the
++	 * compact FDT when there is no room to grow, breaking subsequent
++	 * FDT consumers (dram_init_banksize, etc.).
++	 *
++	 * arch_fixup_fdt() will copy reserved memory later when preparing
++	 * the FDT for the OS, after proper relocation with padding.
++	 */
+ 
+ 	return 0;
+ }
+--- a/board/openhwgroup/cva6_genesysII/Kconfig
++++ b/board/openhwgroup/cva6_genesysII/Kconfig
+@@ -17,6 +17,7 @@
+ 	default 0x80200000 if SPL
+ 	default 0x80000000 if !RISCV_SMODE
+ 	default 0x80200000 if RISCV_SMODE && ARCH_RV64I
++	default 0x80200000 if RISCV_SMODE && ARCH_RV64E
+ 	default 0x80400000 if RISCV_SMODE && ARCH_RV32I
+
+ config SPL_TEXT_BASE

@@ -1,0 +1,1764 @@
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+index 6b39f37..d0a30ab 100644
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -225,7 +225,7 @@ config RISCV
+ 	select THREAD_INFO_IN_TASK
+ 	select TRACE_IRQFLAGS_SUPPORT
+ 	select UACCESS_MEMCPY if !MMU
+-	select VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT
++	select VDSO_GETRANDOM if HAVE_GENERIC_VDSO && 64BIT && !ARCH_RV64E
+ 	select USER_STACKTRACE_SUPPORT
+ 	select ZONE_DMA32 if 64BIT
+ 
+@@ -418,6 +418,22 @@ config ARCH_RV64I
+ 	select ARCH_SUPPORTS_INT128 if CC_HAS_INT128
+ 	select SWIOTLB if MMU
+ 
++config ARCH_RV64E
++	bool "RV64E"
++	depends on NONPORTABLE
++	select 64BIT
++	select SWIOTLB if MMU
++	help
++	  Select this if targeting a RISC-V processor implementing the RV64E
++	  base integer instruction set (16 GPRs instead of 32). This is a
++	  non-standard configuration used by some embedded CVA6 variants.
++
++	  The kernel will be compiled with -march=rv64ema* -mabi=lp64e and
++	  will only use registers x0-x15. The syscall number is passed in
++	  t0 (x5) instead of a7 (x17).
++
++	  If unsure, say N.
++
+ endchoice
+ 
+ # We must be able to map all physical memory into the kernel, but the compiler
+diff --git a/arch/riscv/Makefile b/arch/riscv/Makefile
+index 4c6de57..f7be29c 100644
+--- a/arch/riscv/Makefile
++++ b/arch/riscv/Makefile
+@@ -37,6 +37,14 @@ ifeq ($(CONFIG_ARCH_RV64I),y)
+ 
+ 	KBUILD_RUSTFLAGS += -Ctarget-cpu=generic-rv64 --target=riscv64imac-unknown-none-elf \
+ 			    -Cno-redzone
++else ifeq ($(CONFIG_ARCH_RV64E),y)
++	BITS := 64
++	UTS_MACHINE := riscv64
++
++	KBUILD_CFLAGS += -mabi=lp64e
++	KBUILD_AFLAGS += -mabi=lp64e
++
++	KBUILD_LDFLAGS += -melf64lriscv
+ else
+ 	BITS := 32
+ 	UTS_MACHINE := riscv32
+@@ -60,6 +68,7 @@ endif
+ # ISA string setting
+ riscv-march-$(CONFIG_ARCH_RV32I)	:= rv32ima
+ riscv-march-$(CONFIG_ARCH_RV64I)	:= rv64ima
++riscv-march-$(CONFIG_ARCH_RV64E)	:= rv64ema
+ riscv-march-$(CONFIG_FPU)		:= $(riscv-march-y)fd
+ riscv-march-$(CONFIG_RISCV_ISA_C)	:= $(riscv-march-y)c
+ riscv-march-$(CONFIG_RISCV_ISA_V)	:= $(riscv-march-y)v
+@@ -83,12 +92,12 @@ riscv-march-$(CONFIG_TOOLCHAIN_HAS_ZABHA) := $(riscv-march-y)_zabha
+ 
+ # Remove F,D,V from isa string for all. Keep extensions between "fd" and "v" by
+ # matching non-v and non-multi-letter extensions out with the filter ([^v_]*)
+-KBUILD_CFLAGS += -march=$(shell echo $(riscv-march-y) | sed -E 's/(rv32ima|rv64ima)fd([^v_]*)v?/\1\2/')
++KBUILD_CFLAGS += -march=$(shell echo $(riscv-march-y) | sed -E 's/(rv32ima|rv64ima|rv64ema)fd([^v_]*)v?/\1\2/')
+ 
+ KBUILD_AFLAGS += -march=$(riscv-march-y)
+ 
+ # For C code built with floating-point support, exclude V but keep F and D.
+-CC_FLAGS_FPU  := -march=$(shell echo $(riscv-march-y) | sed -E 's/(rv32ima|rv64ima)([^v_]*)v?/\1\2/')
++CC_FLAGS_FPU  := -march=$(shell echo $(riscv-march-y) | sed -E 's/(rv32ima|rv64ima|rv64ema)([^v_]*)v?/\1\2/')
+ 
+ KBUILD_CFLAGS += -mno-save-restore
+ 
+diff --git a/arch/riscv/include/asm/asm.h b/arch/riscv/include/asm/asm.h
+index e9e8ba8..0a38b0b 100644
+--- a/arch/riscv/include/asm/asm.h
++++ b/arch/riscv/include/asm/asm.h
+@@ -136,6 +136,28 @@
+ 	REG_S x13, PT_A3(sp)
+ 	REG_S x14, PT_A4(sp)
+ 	REG_S x15, PT_A5(sp)
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: registers x16-x31 do not exist.
++	 * Zero their pt_regs slots so ptrace/signals see clean values.
++	 */
++	REG_S zero, PT_A6(sp)
++	REG_S zero, PT_A7(sp)
++	REG_S zero, PT_S2(sp)
++	REG_S zero, PT_S3(sp)
++	REG_S zero, PT_S4(sp)
++	REG_S zero, PT_S5(sp)
++	REG_S zero, PT_S6(sp)
++	REG_S zero, PT_S7(sp)
++	REG_S zero, PT_S8(sp)
++	REG_S zero, PT_S9(sp)
++	REG_S zero, PT_S10(sp)
++	REG_S zero, PT_S11(sp)
++	REG_S zero, PT_T3(sp)
++	REG_S zero, PT_T4(sp)
++	REG_S zero, PT_T5(sp)
++	REG_S zero, PT_T6(sp)
++#else
+ 	REG_S x16, PT_A6(sp)
+ 	REG_S x17, PT_A7(sp)
+ 	REG_S x18, PT_S2(sp)
+@@ -152,6 +174,7 @@
+ 	REG_S x29, PT_T4(sp)
+ 	REG_S x30, PT_T5(sp)
+ 	REG_S x31, PT_T6(sp)
++#endif
+ 	.endm
+ 
+ 	/* restore all GPs except x1 ~ x5 */
+@@ -166,6 +189,7 @@
+ 	REG_L x13, PT_A3(sp)
+ 	REG_L x14, PT_A4(sp)
+ 	REG_L x15, PT_A5(sp)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_L x16, PT_A6(sp)
+ 	REG_L x17, PT_A7(sp)
+ 	REG_L x18, PT_S2(sp)
+@@ -182,6 +206,7 @@
+ 	REG_L x29, PT_T4(sp)
+ 	REG_L x30, PT_T5(sp)
+ 	REG_L x31, PT_T6(sp)
++#endif
+ 	.endm
+ 
+ /* Annotate a function as being unsuitable for kprobes. */
+diff --git a/arch/riscv/include/asm/assembler.h b/arch/riscv/include/asm/assembler.h
+index 1693171..7425c99 100644
+--- a/arch/riscv/include/asm/assembler.h
++++ b/arch/riscv/include/asm/assembler.h
+@@ -45,6 +45,7 @@
+ 		REG_L	a3, (SUSPEND_CONTEXT_REGS + PT_A3)(a0)
+ 		REG_L	a4, (SUSPEND_CONTEXT_REGS + PT_A4)(a0)
+ 		REG_L	a5, (SUSPEND_CONTEXT_REGS + PT_A5)(a0)
++#ifndef CONFIG_ARCH_RV64E
+ 		REG_L	a6, (SUSPEND_CONTEXT_REGS + PT_A6)(a0)
+ 		REG_L	a7, (SUSPEND_CONTEXT_REGS + PT_A7)(a0)
+ 		REG_L	s2, (SUSPEND_CONTEXT_REGS + PT_S2)(a0)
+@@ -57,6 +58,7 @@
+ 		REG_L	s9, (SUSPEND_CONTEXT_REGS + PT_S9)(a0)
+ 		REG_L	s10, (SUSPEND_CONTEXT_REGS + PT_S10)(a0)
+ 		REG_L	s11, (SUSPEND_CONTEXT_REGS + PT_S11)(a0)
++#endif
+ 	.endm
+ 
+ /*
+diff --git a/arch/riscv/include/asm/processor.h b/arch/riscv/include/asm/processor.h
+index da54261..cc99441 100644
+--- a/arch/riscv/include/asm/processor.h
++++ b/arch/riscv/include/asm/processor.h
+@@ -106,7 +106,11 @@ struct thread_struct {
+ 	/* Callee-saved registers */
+ 	unsigned long ra;
+ 	unsigned long sp;	/* Kernel mode stack */
++#ifdef CONFIG_ARCH_RV64E
++	unsigned long s[2];	/* RV64E: only s0 (fp), s1 */
++#else
+ 	unsigned long s[12];	/* s[0]: frame pointer */
++#endif
+ 	struct __riscv_d_ext_state fstate;
+ 	unsigned long bad_cause;
+ 	unsigned long envcfg;
+diff --git a/arch/riscv/include/asm/ptrace.h b/arch/riscv/include/asm/ptrace.h
+index addc818..6494a28 100644
+--- a/arch/riscv/include/asm/ptrace.h
++++ b/arch/riscv/include/asm/ptrace.h
+@@ -158,6 +158,18 @@ static inline unsigned long regs_get_register(struct pt_regs *regs,
+ static inline unsigned long regs_get_kernel_argument(struct pt_regs *regs,
+ 						unsigned int n)
+ {
++#ifdef CONFIG_ARCH_RV64E
++	/* RV64E: only 6 argument registers (a0-a5), a6/a7 don't exist */
++	static const int nr_reg_arguments = 6;
++	static const unsigned int argument_offs[] = {
++		offsetof(struct pt_regs, a0),
++		offsetof(struct pt_regs, a1),
++		offsetof(struct pt_regs, a2),
++		offsetof(struct pt_regs, a3),
++		offsetof(struct pt_regs, a4),
++		offsetof(struct pt_regs, a5),
++	};
++#else
+ 	static const int nr_reg_arguments = 8;
+ 	static const unsigned int argument_offs[] = {
+ 		offsetof(struct pt_regs, a0),
+@@ -169,6 +181,7 @@ static inline unsigned long regs_get_kernel_argument(struct pt_regs *regs,
+ 		offsetof(struct pt_regs, a6),
+ 		offsetof(struct pt_regs, a7),
+ 	};
++#endif
+ 
+ 	if (n < nr_reg_arguments)
+ 		return regs_get_register(regs, argument_offs[n]);
+diff --git a/arch/riscv/include/asm/syscall.h b/arch/riscv/include/asm/syscall.h
+index 8067e66..3a543ae 100644
+--- a/arch/riscv/include/asm/syscall.h
++++ b/arch/riscv/include/asm/syscall.h
+@@ -27,14 +27,22 @@ extern void * const compat_sys_call_table[];
+ static inline int syscall_get_nr(struct task_struct *task,
+ 				 struct pt_regs *regs)
+ {
++#ifdef CONFIG_ARCH_RV64E
++	return regs->t0;	/* RV64E: syscall number in t0 (x5) */
++#else
+ 	return regs->a7;
++#endif
+ }
+ 
+ static inline void syscall_set_nr(struct task_struct *task,
+ 				  struct pt_regs *regs,
+ 				  int nr)
+ {
++#ifdef CONFIG_ARCH_RV64E
++	regs->t0 = nr;		/* RV64E: syscall number in t0 (x5) */
++#else
+ 	regs->a7 = nr;
++#endif
+ }
+ 
+ static inline void syscall_rollback(struct task_struct *task,
+diff --git a/arch/riscv/include/asm/vdso/getrandom.h b/arch/riscv/include/asm/vdso/getrandom.h
+index ab4aef9..103a76f 100644
+--- a/arch/riscv/include/asm/vdso/getrandom.h
++++ b/arch/riscv/include/asm/vdso/getrandom.h
+@@ -12,7 +12,11 @@
+ static __always_inline ssize_t getrandom_syscall(void *_buffer, size_t _len, unsigned int _flags)
+ {
+ 	register long ret asm("a0");
++#ifdef CONFIG_ARCH_RV64E
++	register long nr asm("t0") = __NR_getrandom;
++#else
+ 	register long nr asm("a7") = __NR_getrandom;
++#endif
+ 	register void *buffer asm("a0") = _buffer;
+ 	register size_t len asm("a1") = _len;
+ 	register unsigned int flags asm("a2") = _flags;
+diff --git a/arch/riscv/include/asm/vdso/gettimeofday.h b/arch/riscv/include/asm/vdso/gettimeofday.h
+index 9ec08fa..cf94755 100644
+--- a/arch/riscv/include/asm/vdso/gettimeofday.h
++++ b/arch/riscv/include/asm/vdso/gettimeofday.h
+@@ -24,7 +24,11 @@ int gettimeofday_fallback(struct __kernel_old_timeval *_tv,
+ 	register struct __kernel_old_timeval *tv asm("a0") = _tv;
+ 	register struct timezone *tz asm("a1") = _tz;
+ 	register long ret asm("a0");
++#ifdef CONFIG_ARCH_RV64E
++	register long nr asm("t0") = __NR_gettimeofday;
++#else
+ 	register long nr asm("a7") = __NR_gettimeofday;
++#endif
+ 
+ 	asm volatile ("ecall\n"
+ 		      : "=r" (ret)
+@@ -40,7 +44,11 @@ long clock_gettime_fallback(clockid_t _clkid, struct __kernel_timespec *_ts)
+ 	register clockid_t clkid asm("a0") = _clkid;
+ 	register struct __kernel_timespec *ts asm("a1") = _ts;
+ 	register long ret asm("a0");
++#ifdef CONFIG_ARCH_RV64E
++	register long nr asm("t0") = __NR_clock_gettime;
++#else
+ 	register long nr asm("a7") = __NR_clock_gettime;
++#endif
+ 
+ 	asm volatile ("ecall\n"
+ 		      : "=r" (ret)
+@@ -56,7 +64,11 @@ int clock_getres_fallback(clockid_t _clkid, struct __kernel_timespec *_ts)
+ 	register clockid_t clkid asm("a0") = _clkid;
+ 	register struct __kernel_timespec *ts asm("a1") = _ts;
+ 	register long ret asm("a0");
++#ifdef CONFIG_ARCH_RV64E
++	register long nr asm("t0") = __NR_clock_getres;
++#else
+ 	register long nr asm("a7") = __NR_clock_getres;
++#endif
+ 
+ 	asm volatile ("ecall\n"
+ 		      : "=r" (ret)
+diff --git a/arch/riscv/kernel/asm-offsets.c b/arch/riscv/kernel/asm-offsets.c
+index 7d42d3b..2c4bc0d 100644
+--- a/arch/riscv/kernel/asm-offsets.c
++++ b/arch/riscv/kernel/asm-offsets.c
+@@ -25,6 +25,7 @@ void asm_offsets(void)
+ 	OFFSET(TASK_THREAD_SP, task_struct, thread.sp);
+ 	OFFSET(TASK_THREAD_S0, task_struct, thread.s[0]);
+ 	OFFSET(TASK_THREAD_S1, task_struct, thread.s[1]);
++#ifndef CONFIG_ARCH_RV64E
+ 	OFFSET(TASK_THREAD_S2, task_struct, thread.s[2]);
+ 	OFFSET(TASK_THREAD_S3, task_struct, thread.s[3]);
+ 	OFFSET(TASK_THREAD_S4, task_struct, thread.s[4]);
+@@ -35,6 +36,7 @@ void asm_offsets(void)
+ 	OFFSET(TASK_THREAD_S9, task_struct, thread.s[9]);
+ 	OFFSET(TASK_THREAD_S10, task_struct, thread.s[10]);
+ 	OFFSET(TASK_THREAD_S11, task_struct, thread.s[11]);
++#endif
+ 	OFFSET(TASK_THREAD_SUM, task_struct, thread.sum);
+ 
+ 	OFFSET(TASK_TI_CPU, task_struct, thread_info.cpu);
+diff --git a/arch/riscv/kernel/copy-unaligned.S b/arch/riscv/kernel/copy-unaligned.S
+index 2b3d939..3418cac 100644
+--- a/arch/riscv/kernel/copy-unaligned.S
++++ b/arch/riscv/kernel/copy-unaligned.S
+@@ -8,6 +8,28 @@
+ 
+ /* void __riscv_copy_words_unaligned(void *, const void *, size_t) */
+ /* Performs a memcpy without aligning buffers, using word loads and stores. */
++#ifdef CONFIG_ARCH_RV64E
++/* Note: The size is truncated to a multiple of 4 * SZREG (RV64E: fewer regs) */
++SYM_FUNC_START(__riscv_copy_words_unaligned)
++	andi  a4, a2, ~((4*SZREG)-1)
++	beqz  a4, 2f
++	add   a3, a1, a4
++1:
++	REG_L a4,       0(a1)
++	REG_L a5,   SZREG(a1)
++	REG_L t0, 2*SZREG(a1)
++	REG_L t1, 3*SZREG(a1)
++	REG_S a4,       0(a0)
++	REG_S a5,   SZREG(a0)
++	REG_S t0, 2*SZREG(a0)
++	REG_S t1, 3*SZREG(a0)
++	addi  a0, a0, 4*SZREG
++	addi  a1, a1, 4*SZREG
++	bltu  a1, a3, 1b
++2:
++	ret
++SYM_FUNC_END(__riscv_copy_words_unaligned)
++#else
+ /* Note: The size is truncated to a multiple of 8 * SZREG */
+ SYM_FUNC_START(__riscv_copy_words_unaligned)
+ 	andi  a4, a2, ~((8*SZREG)-1)
+@@ -33,13 +55,35 @@ SYM_FUNC_START(__riscv_copy_words_unaligned)
+ 	addi  a0, a0, 8*SZREG
+ 	addi  a1, a1, 8*SZREG
+ 	bltu  a1, a3, 1b
+-
+ 2:
+ 	ret
+ SYM_FUNC_END(__riscv_copy_words_unaligned)
++#endif
+ 
+ /* void __riscv_copy_bytes_unaligned(void *, const void *, size_t) */
+ /* Performs a memcpy without aligning buffers, using only byte accesses. */
++#ifdef CONFIG_ARCH_RV64E
++/* Note: The size is truncated to a multiple of 4 (RV64E: fewer regs) */
++SYM_FUNC_START(__riscv_copy_bytes_unaligned)
++	andi a4, a2, ~(4-1)
++	beqz a4, 2f
++	add  a3, a1, a4
++1:
++	lb   a4, 0(a1)
++	lb   a5, 1(a1)
++	lb   t0, 2(a1)
++	lb   t1, 3(a1)
++	sb   a4, 0(a0)
++	sb   a5, 1(a0)
++	sb   t0, 2(a0)
++	sb   t1, 3(a0)
++	addi a0, a0, 4
++	addi a1, a1, 4
++	bltu a1, a3, 1b
++2:
++	ret
++SYM_FUNC_END(__riscv_copy_bytes_unaligned)
++#else
+ /* Note: The size is truncated to a multiple of 8 */
+ SYM_FUNC_START(__riscv_copy_bytes_unaligned)
+ 	andi a4, a2, ~(8-1)
+@@ -65,7 +109,7 @@ SYM_FUNC_START(__riscv_copy_bytes_unaligned)
+ 	addi a0, a0, 8
+ 	addi a1, a1, 8
+ 	bltu a1, a3, 1b
+-
+ 2:
+ 	ret
+ SYM_FUNC_END(__riscv_copy_bytes_unaligned)
++#endif
+diff --git a/arch/riscv/kernel/crash_save_regs.S b/arch/riscv/kernel/crash_save_regs.S
+index b2a1908..3588867 100644
+--- a/arch/riscv/kernel/crash_save_regs.S
++++ b/arch/riscv/kernel/crash_save_regs.S
+@@ -26,6 +26,34 @@ SYM_CODE_START(riscv_crash_save_regs)
+ 	REG_S a3,  PT_A3(a0)	/* x13 */
+ 	REG_S a4,  PT_A4(a0)	/* x14 */
+ 	REG_S a5,  PT_A5(a0)	/* x15 */
++#ifdef CONFIG_ARCH_RV64E
++	REG_S zero, PT_A6(a0)
++	REG_S zero, PT_A7(a0)
++	REG_S zero, PT_S2(a0)
++	REG_S zero, PT_S3(a0)
++	REG_S zero, PT_S4(a0)
++	REG_S zero, PT_S5(a0)
++	REG_S zero, PT_S6(a0)
++	REG_S zero, PT_S7(a0)
++	REG_S zero, PT_S8(a0)
++	REG_S zero, PT_S9(a0)
++	REG_S zero, PT_S10(a0)
++	REG_S zero, PT_S11(a0)
++	REG_S zero, PT_T3(a0)
++	REG_S zero, PT_T4(a0)
++	REG_S zero, PT_T5(a0)
++	REG_S zero, PT_T6(a0)
++
++	csrr t1, CSR_STATUS
++	auipc t2, 0x0
++	csrr a1, CSR_TVAL
++	csrr a2, CSR_CAUSE
++
++	REG_S t1, PT_STATUS(a0)
++	REG_S t2, PT_EPC(a0)
++	REG_S a1, PT_BADADDR(a0)
++	REG_S a2, PT_CAUSE(a0)
++#else
+ 	REG_S a6,  PT_A6(a0)	/* x16 */
+ 	REG_S a7,  PT_A7(a0)	/* x17 */
+ 	REG_S s2,  PT_S2(a0)	/* x18 */
+@@ -52,5 +80,6 @@ SYM_CODE_START(riscv_crash_save_regs)
+ 	REG_S t2, PT_EPC(a0)
+ 	REG_S t3, PT_BADADDR(a0)
+ 	REG_S t4, PT_CAUSE(a0)
++#endif
+ 	ret
+ SYM_CODE_END(riscv_crash_save_regs)
+diff --git a/arch/riscv/kernel/entry.S b/arch/riscv/kernel/entry.S
+index 9b9dec6..2bf29b4 100644
+--- a/arch/riscv/kernel/entry.S
++++ b/arch/riscv/kernel/entry.S
+@@ -146,6 +146,25 @@ SYM_CODE_START(handle_exception)
+ 	 */
+ 	li t0, SR_SUM | SR_FS_VS
+ 
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: s2-s5 don't exist. Use t1/t2 as immediates (just saved)
++	 * and s0/s1 for values that must survive across calls.
++	 * s0 = CAUSE (needed after calls), s1 = old TP (for SCS macro).
++	 */
++	REG_L t1, TASK_TI_USER_SP(tp)
++	csrrc t2, CSR_STATUS, t0
++	csrr a0, CSR_EPC
++	csrr a1, CSR_TVAL
++	csrr s0, CSR_CAUSE
++	csrr s1, CSR_SCRATCH
++	REG_S t1, PT_SP(sp)
++	REG_S t2, PT_STATUS(sp)
++	REG_S a0, PT_EPC(sp)
++	REG_S a1, PT_BADADDR(sp)
++	REG_S s0, PT_CAUSE(sp)
++	REG_S s1, PT_TP(sp)
++#else
+ 	REG_L s0, TASK_TI_USER_SP(tp)
+ 	csrrc s1, CSR_STATUS, t0
+ 	csrr s2, CSR_EPC
+@@ -158,6 +177,7 @@ SYM_CODE_START(handle_exception)
+ 	REG_S s3, PT_BADADDR(sp)
+ 	REG_S s4, PT_CAUSE(sp)
+ 	REG_S s5, PT_TP(sp)
++#endif
+ 
+ 	/*
+ 	 * Set the scratch register to 0, so that if a recursive exception
+@@ -169,7 +189,11 @@ SYM_CODE_START(handle_exception)
+ 	load_global_pointer
+ 
+ 	/* Load the kernel shadow call stack pointer if coming from userspace */
++#ifdef CONFIG_ARCH_RV64E
++	scs_load_current_if_task_changed s1
++#else
+ 	scs_load_current_if_task_changed s5
++#endif
+ 
+ #ifdef CONFIG_RISCV_ISA_V_PREEMPTIVE
+ 	move a0, sp
+@@ -181,14 +205,22 @@ SYM_CODE_START(handle_exception)
+ 	 * MSB of cause differentiates between
+ 	 * interrupts and exceptions
+ 	 */
++#ifdef CONFIG_ARCH_RV64E
++	bge s0, zero, 1f
++#else
+ 	bge s4, zero, 1f
++#endif
+ 
+ 	/* Handle interrupts */
+ 	call do_irq
+ 	j ret_from_exception
+ 1:
+ 	/* Handle other exceptions */
++#ifdef CONFIG_ARCH_RV64E
++	slli t0, s0, RISCV_LGPTR
++#else
+ 	slli t0, s4, RISCV_LGPTR
++#endif
+ 	la t1, excp_vect_table
+ 	la t2, excp_vect_table_end
+ 	add t0, t1, t0
+@@ -286,6 +318,15 @@ ASM_NOKPROBE(ret_from_exception)
+ #ifdef CONFIG_VMAP_STACK
+ SYM_CODE_START_LOCAL(handle_kernel_stack_overflow)
+ 	/* we reach here from kernel context, sscratch must be 0 */
++#ifdef CONFIG_ARCH_RV64E
++	/* RV64E: x31 (t6) doesn't exist, use x7 (t2) via scratch */
++	csrrw x7, CSR_SCRATCH, x7
++	asm_per_cpu sp, overflow_stack, x7
++	li x7, OVERFLOW_STACK_SIZE
++	add sp, sp, x7
++	xor x7, x7, x7
++	csrrw x7, CSR_SCRATCH, x7
++#else
+ 	csrrw x31, CSR_SCRATCH, x31
+ 	asm_per_cpu sp, overflow_stack, x31
+ 	li x31, OVERFLOW_STACK_SIZE
+@@ -293,6 +334,7 @@ SYM_CODE_START_LOCAL(handle_kernel_stack_overflow)
+ 	/* zero out x31 again and restore x31 */
+ 	xor x31, x31, x31
+ 	csrrw x31, CSR_SCRATCH, x31
++#endif
+ 
+ 	addi sp, sp, -(PT_SIZE_ON_STACK)
+ 
+@@ -302,6 +344,20 @@ SYM_CODE_START_LOCAL(handle_kernel_stack_overflow)
+ 	REG_S x5,  PT_T0(sp)
+ 	save_from_x6_to_x31
+ 
++#ifdef CONFIG_ARCH_RV64E
++	REG_L t1, TASK_TI_KERNEL_SP(tp)
++	csrr t2, CSR_STATUS
++	csrr a0, CSR_EPC
++	csrr a1, CSR_TVAL
++	csrr a2, CSR_CAUSE
++	csrr a3, CSR_SCRATCH
++	REG_S t1, PT_SP(sp)
++	REG_S t2, PT_STATUS(sp)
++	REG_S a0, PT_EPC(sp)
++	REG_S a1, PT_BADADDR(sp)
++	REG_S a2, PT_CAUSE(sp)
++	REG_S a3, PT_TP(sp)
++#else
+ 	REG_L s0, TASK_TI_KERNEL_SP(tp)
+ 	csrr s1, CSR_STATUS
+ 	csrr s2, CSR_EPC
+@@ -314,6 +370,7 @@ SYM_CODE_START_LOCAL(handle_kernel_stack_overflow)
+ 	REG_S s3, PT_BADADDR(sp)
+ 	REG_S s4, PT_CAUSE(sp)
+ 	REG_S s5, PT_TP(sp)
++#endif
+ 	move a0, sp
+ 	tail handle_bad_stack
+ SYM_CODE_END(handle_kernel_stack_overflow)
+@@ -392,6 +449,7 @@ SYM_FUNC_START(__switch_to)
+ 	REG_S sp,  TASK_THREAD_SP_RA(a3)
+ 	REG_S s0,  TASK_THREAD_S0_RA(a3)
+ 	REG_S s1,  TASK_THREAD_S1_RA(a3)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_S s2,  TASK_THREAD_S2_RA(a3)
+ 	REG_S s3,  TASK_THREAD_S3_RA(a3)
+ 	REG_S s4,  TASK_THREAD_S4_RA(a3)
+@@ -402,6 +460,7 @@ SYM_FUNC_START(__switch_to)
+ 	REG_S s9,  TASK_THREAD_S9_RA(a3)
+ 	REG_S s10, TASK_THREAD_S10_RA(a3)
+ 	REG_S s11, TASK_THREAD_S11_RA(a3)
++#endif
+ 
+ 	/* save the user space access flag */
+ 	csrr  s0, CSR_STATUS
+@@ -418,6 +477,7 @@ SYM_FUNC_START(__switch_to)
+ 	REG_L sp,  TASK_THREAD_SP_RA(a4)
+ 	REG_L s0,  TASK_THREAD_S0_RA(a4)
+ 	REG_L s1,  TASK_THREAD_S1_RA(a4)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_L s2,  TASK_THREAD_S2_RA(a4)
+ 	REG_L s3,  TASK_THREAD_S3_RA(a4)
+ 	REG_L s4,  TASK_THREAD_S4_RA(a4)
+@@ -428,6 +488,7 @@ SYM_FUNC_START(__switch_to)
+ 	REG_L s9,  TASK_THREAD_S9_RA(a4)
+ 	REG_L s10, TASK_THREAD_S10_RA(a4)
+ 	REG_L s11, TASK_THREAD_S11_RA(a4)
++#endif
+ 	/* The offset of thread_info in task_struct is zero. */
+ 	move tp, a1
+ 	/* Switch to the next shadow call stack */
+@@ -464,7 +525,11 @@ SYM_DATA_END_LABEL(excp_vect_table, SYM_L_LOCAL, excp_vect_table_end)
+ 
+ #ifndef CONFIG_MMU
+ SYM_DATA_START(__user_rt_sigreturn)
++#ifdef CONFIG_ARCH_RV64E
++	li t0, __NR_rt_sigreturn	/* RV64E: syscall number in t0 */
++#else
+ 	li a7, __NR_rt_sigreturn
++#endif
+ 	ecall
+ SYM_DATA_END(__user_rt_sigreturn)
+ #endif
+diff --git a/arch/riscv/kernel/head.S b/arch/riscv/kernel/head.S
+index bdf3352..7385267 100644
+--- a/arch/riscv/kernel/head.S
++++ b/arch/riscv/kernel/head.S
+@@ -29,7 +29,11 @@ SYM_CODE_START(_start)
+ 	/*
+ 	 * This instruction decodes to "MZ" ASCII required by UEFI.
+ 	 */
++#ifdef CONFIG_ARCH_RV64E
++	.2byte 0x5a4d	/* "MZ" EFI magic: same bytes as c.li s4,-13 */
++#else
+ 	c.li s4,-13
++#endif
+ 	j _start_kernel
+ #else
+ 	/* jump to start kernel */
+@@ -384,6 +388,7 @@ SYM_CODE_START_LOCAL(reset_regs)
+ 	li	a3, 0
+ 	li	a4, 0
+ 	li	a5, 0
++#ifndef CONFIG_ARCH_RV64E
+ 	li	a6, 0
+ 	li	a7, 0
+ 	li	s2, 0
+@@ -400,6 +405,7 @@ SYM_CODE_START_LOCAL(reset_regs)
+ 	li	t4, 0
+ 	li	t5, 0
+ 	li	t6, 0
++#endif
+ 	csrw	CSR_SCRATCH, 0
+ 
+ #ifdef CONFIG_FPU
+diff --git a/arch/riscv/kernel/hibernate-asm.S b/arch/riscv/kernel/hibernate-asm.S
+index d040dcf..8833003 100644
+--- a/arch/riscv/kernel/hibernate-asm.S
++++ b/arch/riscv/kernel/hibernate-asm.S
+@@ -45,8 +45,17 @@ SYM_FUNC_END(__hibernate_cpu_resume)
+ SYM_FUNC_START(hibernate_restore_image)
+ 	mv	s0, a0
+ 	mv	s1, a1
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E: s2/s4 don't exist. Use a3/a4 which are caller-saved
++	 * but safe here since we never return — we jump to relocated code.
++	 */
++	mv	a3, a2
++	REG_L	a4, restore_pblist
++#else
+ 	mv	s2, a2
+ 	REG_L	s4, restore_pblist
++#endif
+ 	REG_L	a1, relocated_restore_code
+ 
+ 	jr	a1
+@@ -64,6 +73,17 @@ SYM_FUNC_START(hibernate_core_restore_code)
+ 	sfence.vma
+ .Lcopy:
+ 	/* The below code will restore the hibernated image. */
++#ifdef CONFIG_ARCH_RV64E
++	REG_L	a1, HIBERN_PBE_ADDR(a4)
++	REG_L	a0, HIBERN_PBE_ORIG(a4)
++
++	copy_page a0, a1
++
++	REG_L	a4, HIBERN_PBE_NEXT(a4)
++	bnez	a4, .Lcopy
++
++	jr	a3
++#else
+ 	REG_L	a1, HIBERN_PBE_ADDR(s4)
+ 	REG_L	a0, HIBERN_PBE_ORIG(s4)
+ 
+@@ -73,4 +93,5 @@ SYM_FUNC_START(hibernate_core_restore_code)
+ 	bnez	s4, .Lcopy
+ 
+ 	jr	s2
++#endif
+ SYM_FUNC_END(hibernate_core_restore_code)
+diff --git a/arch/riscv/kernel/kexec_relocate.S b/arch/riscv/kernel/kexec_relocate.S
+index de0a4b3..7aac683 100644
+--- a/arch/riscv/kernel/kexec_relocate.S
++++ b/arch/riscv/kernel/kexec_relocate.S
+@@ -10,6 +10,107 @@
+ #include <linux/linkage.h> /* For SYM_* macros */
+ 
+ .section ".rodata"
++#ifdef CONFIG_ARCH_RV64E
++SYM_CODE_START(riscv_kexec_relocate)
++	/*
++	 * RV64E register allocation (only x0-x15 available):
++	 * s0: Pointer to the current entry (mutable)
++	 * s1: (const) Physical address of the main loop
++	 * a1: (const) Phys address to jump to after relocation
++	 * a2: (const) Phys address of the FDT image
++	 * a3: (const) The hartid of the current hart
++	 * a5: Pointer to the destination address for the relocation
++	 * t0, t1, t2: temporaries
++	 * a4: va_pa_offset (only used during setup, then free)
++	 */
++	mv	s0, a0
++	/* a1 = jump target (keep), a2 = FDT (keep), a3 = hartid (keep) */
++	/* a4 = va_pa_offset (used once below) */
++	mv	a5, zero
++
++	/* Disable / cleanup interrupts */
++	csrw	CSR_SIE, zero
++	csrw	CSR_SIP, zero
++
++	la	s1, 1f
++	sub	s1, s1, a4
++	csrw	CSR_STVEC, s1
++	/* a4 is now free */
++
++	nop
++
++	/* Process entries in a loop */
++.align 2
++1:
++	REG_L	t0, 0(s0)		/* t0 = *image->entry */
++	addi	s0, s0, RISCV_SZPTR	/* image->entry++ */
++
++	/* IND_DESTINATION entry ? -> save destination address */
++	andi	t1, t0, 0x1
++	beqz	t1, 2f
++	andi	a5, t0, ~0x1
++	j	1b
++
++2:
++	/* IND_INDIRECTION entry ? -> update next entry ptr (PA) */
++	andi	t1, t0, 0x2
++	beqz	t1, 2f
++	andi	s0, t0, ~0x2
++	csrw	CSR_SATP, zero
++	jr	s1
++
++2:
++	/* IND_DONE entry ? -> jump to done label */
++	andi	t1, t0, 0x4
++	beqz	t1, 2f
++	j	4f
++
++2:
++	/*
++	 * IND_SOURCE entry ? -> copy page word by word to the
++	 * destination address we got from IND_DESTINATION
++	 */
++	andi	t1, t0, 0x8
++	beqz	t1, 1b		/* Unknown entry type, ignore it */
++	andi	t0, t0, ~0x8
++	li	t2, (PAGE_SIZE / RISCV_SZPTR)	/* i = num words per page */
++3:	/* copy loop */
++	REG_L	t1, (t0)	/* t1 = *src_ptr */
++	REG_S	t1, (a5)	/* *dst_ptr = *src_ptr */
++	addi	t0, t0, RISCV_SZPTR /* src_ptr++ */
++	addi	a5, a5, RISCV_SZPTR /* dst_ptr++ */
++	addi	t2, t2, -0x1	/* i-- */
++	beqz	t2, 1b		/* copy done ? */
++	j	3b
++
++4:
++	/* Pass the arguments to the next kernel / Cleanup */
++	mv	a0, a3		/* a0 = hartid */
++	mv	t0, a1		/* save jump target */
++	mv	a1, a2		/* a1 = FDT */
++	mv	a2, t0		/* a2 = jump target */
++
++	/* Cleanup */
++	mv	a3, zero
++	mv	a4, zero
++	mv	a5, zero
++
++	mv	s0, zero
++	mv	s1, zero
++
++	mv	t0, zero
++	mv	t1, zero
++	mv	t2, zero
++	csrw	CSR_SEPC, zero
++	csrw	CSR_SCAUSE, zero
++	csrw	CSR_SSCRATCH, zero
++
++	fence.i
++
++	jr	a2
++
++SYM_CODE_END(riscv_kexec_relocate)
++#else
+ SYM_CODE_START(riscv_kexec_relocate)
+ 
+ 	/*
+@@ -143,11 +244,49 @@ SYM_CODE_START(riscv_kexec_relocate)
+ 	jr	a2
+ 
+ SYM_CODE_END(riscv_kexec_relocate)
++#endif
+ riscv_kexec_relocate_end:
+ 
+ 
+ /* Used for jumping to crashkernel */
+ .section ".text"
++#ifdef CONFIG_ARCH_RV64E
++SYM_CODE_START(riscv_kexec_norelocate)
++	/*
++	 * RV64E: no s2, rearrange using only s0, s1 + a-regs.
++	 * a1 = jump target, a2 = FDT, a3 = hartid
++	 */
++
++	/* Disable / cleanup interrupts */
++	csrw	CSR_SIE, zero
++	csrw	CSR_SIP, zero
++
++	/* Rearrange args: a0=hartid, a1=FDT, a2=jump */
++	mv	a0, a3
++	mv	t0, a1
++	mv	a1, a2
++	mv	a2, t0
++
++	/* Cleanup */
++	mv	a3, zero
++	mv	a4, zero
++	mv	a5, zero
++
++	mv	s0, zero
++	mv	s1, zero
++
++	mv	t0, zero
++	mv	t1, zero
++	mv	t2, zero
++	csrw	CSR_SEPC, zero
++	csrw	CSR_SCAUSE, zero
++	csrw	CSR_SSCRATCH, zero
++
++	csrw	CSR_STVEC, a2
++	csrw	CSR_SATP, zero
++
++SYM_CODE_END(riscv_kexec_norelocate)
++#else
+ SYM_CODE_START(riscv_kexec_norelocate)
+ 	/*
+ 	 * s0: (const) Phys address to jump to
+@@ -208,6 +347,7 @@ SYM_CODE_START(riscv_kexec_norelocate)
+ 	csrw	CSR_SATP, zero
+ 
+ SYM_CODE_END(riscv_kexec_norelocate)
++#endif
+ 
+ .section ".rodata"
+ SYM_DATA(riscv_kexec_relocate_size,
+diff --git a/arch/riscv/kernel/mcount-dyn.S b/arch/riscv/kernel/mcount-dyn.S
+index 48f6c4f..c304f00 100644
+--- a/arch/riscv/kernel/mcount-dyn.S
++++ b/arch/riscv/kernel/mcount-dyn.S
+@@ -13,6 +13,44 @@
+ 
+ 	.text
+ 
++#ifdef CONFIG_ARCH_RV64E
++/* RV64E: only a0-a5 argument regs (no a6/a7) */
++#define ABI_SIZE_ON_STACK	64
++#define ABI_A0			0
++#define ABI_A1			8
++#define ABI_A2			16
++#define ABI_A3			24
++#define ABI_A4			32
++#define ABI_A5			40
++#define ABI_T0			48
++#define ABI_RA			56
++
++	.macro SAVE_ABI
++	addi	sp, sp, -ABI_SIZE_ON_STACK
++
++	REG_S	a0, ABI_A0(sp)
++	REG_S	a1, ABI_A1(sp)
++	REG_S	a2, ABI_A2(sp)
++	REG_S	a3, ABI_A3(sp)
++	REG_S	a4, ABI_A4(sp)
++	REG_S	a5, ABI_A5(sp)
++	REG_S	t0, ABI_T0(sp)
++	REG_S	ra, ABI_RA(sp)
++	.endm
++
++	.macro RESTORE_ABI
++	REG_L	a0, ABI_A0(sp)
++	REG_L	a1, ABI_A1(sp)
++	REG_L	a2, ABI_A2(sp)
++	REG_L	a3, ABI_A3(sp)
++	REG_L	a4, ABI_A4(sp)
++	REG_L	a5, ABI_A5(sp)
++	REG_L	t0, ABI_T0(sp)
++	REG_L	ra, ABI_RA(sp)
++
++	addi	sp, sp, ABI_SIZE_ON_STACK
++	.endm
++#else
+ #define ABI_SIZE_ON_STACK	80
+ #define ABI_A0			0
+ #define ABI_A1			8
+@@ -54,6 +92,7 @@
+ 
+ 	addi	sp, sp, ABI_SIZE_ON_STACK
+ 	.endm
++#endif
+ 
+ /**
+ * SAVE_ABI_REGS - save regs against the ftrace_regs struct
+@@ -91,10 +130,12 @@
+ 	REG_S	x6,  FREGS_T1(sp)
+ #ifdef CONFIG_CC_IS_CLANG
+ 	REG_S	x7,  FREGS_T2(sp)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_S	x28, FREGS_T3(sp)
+ 	REG_S	x29, FREGS_T4(sp)
+ 	REG_S	x30, FREGS_T5(sp)
+ 	REG_S	x31, FREGS_T6(sp)
++#endif
+ #endif
+ 	// save the arguments
+ 	REG_S	x10, FREGS_A0(sp)
+@@ -103,8 +144,10 @@
+ 	REG_S	x13, FREGS_A3(sp)
+ 	REG_S	x14, FREGS_A4(sp)
+ 	REG_S	x15, FREGS_A5(sp)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_S	x16, FREGS_A6(sp)
+ 	REG_S	x17, FREGS_A7(sp)
++#endif
+ 	mv	a0, sp
+ 	addi	a0, a0, FREGS_SIZE_ON_STACK
+ 	REG_S	a0, FREGS_SP(sp)	// Put original SP on stack
+@@ -119,10 +162,12 @@
+ 	REG_L	x6,  FREGS_T1(sp)
+ #ifdef CONFIG_CC_IS_CLANG
+ 	REG_L	x7,  FREGS_T2(sp)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_L	x28, FREGS_T3(sp)
+ 	REG_L	x29, FREGS_T4(sp)
+ 	REG_L	x30, FREGS_T5(sp)
+ 	REG_L	x31, FREGS_T6(sp)
++#endif
+ #endif
+ 	// restore the arguments
+ 	REG_L	x10, FREGS_A0(sp)
+@@ -131,8 +176,10 @@
+ 	REG_L	x13, FREGS_A3(sp)
+ 	REG_L	x14, FREGS_A4(sp)
+ 	REG_L	x15, FREGS_A5(sp)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_L	x16, FREGS_A6(sp)
+ 	REG_L	x17, FREGS_A7(sp)
++#endif
+ 
+ 	addi	sp, sp, FREGS_SIZE_ON_STACK
+ 	.endm
+diff --git a/arch/riscv/kernel/mcount.S b/arch/riscv/kernel/mcount.S
+index da4a400..9fe355b 100644
+--- a/arch/riscv/kernel/mcount.S
++++ b/arch/riscv/kernel/mcount.S
+@@ -80,6 +80,53 @@ SYM_FUNC_END(return_to_handler)
+ #endif
+ 
+ #ifndef CONFIG_DYNAMIC_FTRACE
++#ifdef CONFIG_ARCH_RV64E
++/*
++ * RV64E static _mcount: only t0-t2 available as temporaries.
++ * t0 = ftrace_stub address (comparison base)
++ * t1 = loaded function pointer / temp
++ * t2 = temp for second comparison
++ */
++SYM_FUNC_START(_mcount)
++	la	t0, ftrace_stub
++#ifdef CONFIG_FUNCTION_GRAPH_TRACER
++	la	t1, ftrace_graph_return
++	REG_L	t1, 0(t1)
++	bne	t1, t0, .Ldo_ftrace_graph_caller
++
++	la	t1, ftrace_graph_entry
++	REG_L	t1, 0(t1)
++	la	t2, ftrace_graph_entry_stub
++	bne	t1, t2, .Ldo_ftrace_graph_caller
++#endif
++	la	t1, ftrace_trace_function
++	REG_L	t1, 0(t1)
++	bne	t1, t0, .Ldo_trace
++	ret
++
++#ifdef CONFIG_FUNCTION_GRAPH_TRACER
++.Ldo_ftrace_graph_caller:
++	addi	a0, s0, -SZREG
++	mv	a1, ra
++#ifdef HAVE_FUNCTION_GRAPH_FP_TEST
++	REG_L	a2, -2*SZREG(s0)
++#endif
++	SAVE_ABI_STATE
++	call	prepare_ftrace_return
++	RESTORE_ABI_STATE
++	ret
++#endif
++
++.Ldo_trace:
++	REG_L	a1, -SZREG(s0)
++	mv	a0, ra
++
++	SAVE_ABI_STATE
++	jalr	t1
++	RESTORE_ABI_STATE
++	ret
++SYM_FUNC_END(_mcount)
++#else /* !CONFIG_ARCH_RV64E */
+ SYM_FUNC_START(_mcount)
+ 	la	t4, ftrace_stub
+ #ifdef CONFIG_FUNCTION_GRAPH_TRACER
+@@ -98,10 +145,6 @@ SYM_FUNC_START(_mcount)
+ 	ret
+ 
+ #ifdef CONFIG_FUNCTION_GRAPH_TRACER
+-/*
+- * A pseudo representation for the function graph tracer:
+- * prepare_to_return(&ra_to_caller_of_caller, ra_to_caller)
+- */
+ .Ldo_ftrace_graph_caller:
+ 	addi	a0, s0, -SZREG
+ 	mv	a1, ra
+@@ -114,10 +157,6 @@ SYM_FUNC_START(_mcount)
+ 	ret
+ #endif
+ 
+-/*
+- * A pseudo representation for the function tracer:
+- * (*ftrace_trace_function)(ra_to_caller, ra_to_caller_of_caller)
+- */
+ .Ldo_trace:
+ 	REG_L	a1, -SZREG(s0)
+ 	mv	a0, ra
+@@ -127,5 +166,6 @@ SYM_FUNC_START(_mcount)
+ 	RESTORE_ABI_STATE
+ 	ret
+ SYM_FUNC_END(_mcount)
++#endif /* CONFIG_ARCH_RV64E */
+ #endif
+ EXPORT_SYMBOL(_mcount)
+diff --git a/arch/riscv/kernel/probes/rethook_trampoline.S b/arch/riscv/kernel/probes/rethook_trampoline.S
+index f2cd83d..1d2d861 100644
+--- a/arch/riscv/kernel/probes/rethook_trampoline.S
++++ b/arch/riscv/kernel/probes/rethook_trampoline.S
+@@ -10,6 +10,58 @@
+ 	.text
+ 	.altmacro
+ 
++#ifdef CONFIG_ARCH_RV64E
++	.macro save_all_base_regs
++	REG_S x1,  PT_RA(sp)
++	REG_S x3,  PT_GP(sp)
++	REG_S x4,  PT_TP(sp)
++	REG_S x5,  PT_T0(sp)
++	REG_S x6,  PT_T1(sp)
++	REG_S x7,  PT_T2(sp)
++	REG_S x8,  PT_S0(sp)
++	REG_S x9,  PT_S1(sp)
++	REG_S x10, PT_A0(sp)
++	REG_S x11, PT_A1(sp)
++	REG_S x12, PT_A2(sp)
++	REG_S x13, PT_A3(sp)
++	REG_S x14, PT_A4(sp)
++	REG_S x15, PT_A5(sp)
++	/* Zero x16-x31 slots (registers don't exist in RV64E) */
++	REG_S zero, PT_A6(sp)
++	REG_S zero, PT_A7(sp)
++	REG_S zero, PT_S2(sp)
++	REG_S zero, PT_S3(sp)
++	REG_S zero, PT_S4(sp)
++	REG_S zero, PT_S5(sp)
++	REG_S zero, PT_S6(sp)
++	REG_S zero, PT_S7(sp)
++	REG_S zero, PT_S8(sp)
++	REG_S zero, PT_S9(sp)
++	REG_S zero, PT_S10(sp)
++	REG_S zero, PT_S11(sp)
++	REG_S zero, PT_T3(sp)
++	REG_S zero, PT_T4(sp)
++	REG_S zero, PT_T5(sp)
++	REG_S zero, PT_T6(sp)
++	.endm
++
++	.macro restore_all_base_regs
++	REG_L x3,  PT_GP(sp)
++	REG_L x4,  PT_TP(sp)
++	REG_L x5,  PT_T0(sp)
++	REG_L x6,  PT_T1(sp)
++	REG_L x7,  PT_T2(sp)
++	REG_L x8,  PT_S0(sp)
++	REG_L x9,  PT_S1(sp)
++	REG_L x10, PT_A0(sp)
++	REG_L x11, PT_A1(sp)
++	REG_L x12, PT_A2(sp)
++	REG_L x13, PT_A3(sp)
++	REG_L x14, PT_A4(sp)
++	REG_L x15, PT_A5(sp)
++	/* Skip x16-x31: don't exist in RV64E */
++	.endm
++#else
+ 	.macro save_all_base_regs
+ 	REG_S x1,  PT_RA(sp)
+ 	REG_S x3,  PT_GP(sp)
+@@ -74,6 +126,7 @@
+ 	REG_L x30, PT_T5(sp)
+ 	REG_L x31, PT_T6(sp)
+ 	.endm
++#endif
+ 
+ SYM_CODE_START(arch_rethook_trampoline)
+ 	addi sp, sp, -(PT_SIZE_ON_STACK)
+diff --git a/arch/riscv/kernel/sbi_ecall.c b/arch/riscv/kernel/sbi_ecall.c
+index 24aabb4..1f2149d 100644
+--- a/arch/riscv/kernel/sbi_ecall.c
++++ b/arch/riscv/kernel/sbi_ecall.c
+@@ -32,12 +32,26 @@ struct sbiret __sbi_ecall(unsigned long arg0, unsigned long arg1,
+ 	register uintptr_t a3 asm ("a3") = (uintptr_t)(arg3);
+ 	register uintptr_t a4 asm ("a4") = (uintptr_t)(arg4);
+ 	register uintptr_t a5 asm ("a5") = (uintptr_t)(arg5);
++#ifdef CONFIG_ARCH_RV64E
++	/*
++	 * RV64E SBI convention: a6 (x16) and a7 (x17) don't exist.
++	 * Use t0 for EXT and t1 for FID (matches our custom OpenSBI).
++	 */
++	register uintptr_t t0r asm ("t0") = (uintptr_t)(ext);
++	register uintptr_t t1r asm ("t1") = (uintptr_t)(fid);
++	asm volatile ("ecall"
++		       : "+r" (a0), "+r" (a1)
++		       : "r" (a2), "r" (a3), "r" (a4), "r" (a5),
++			 "r" (t0r), "r" (t1r)
++		       : "memory");
++#else
+ 	register uintptr_t a6 asm ("a6") = (uintptr_t)(fid);
+ 	register uintptr_t a7 asm ("a7") = (uintptr_t)(ext);
+ 	asm volatile ("ecall"
+ 		       : "+r" (a0), "+r" (a1)
+ 		       : "r" (a2), "r" (a3), "r" (a4), "r" (a5), "r" (a6), "r" (a7)
+ 		       : "memory");
++#endif
+ 	ret.error = a0;
+ 	ret.value = a1;
+ 
+diff --git a/arch/riscv/kernel/signal.c b/arch/riscv/kernel/signal.c
+index dbb067e..8287b61 100644
+--- a/arch/riscv/kernel/signal.c
++++ b/arch/riscv/kernel/signal.c
+@@ -473,7 +473,11 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
+ 	 * has chosen to restart at a different PC, ignore the restart.
+ 	 */
+ 	if (syscall && regs->epc == restart_addr && retval == -ERESTART_RESTARTBLOCK)
++#ifdef CONFIG_ARCH_RV64E
++		regs->t0 = __NR_restart_syscall;
++#else
+ 		regs->a7 = __NR_restart_syscall;
++#endif
+ 
+ 	/*
+ 	 * If there is no signal to deliver, we just put the saved
+diff --git a/arch/riscv/kernel/suspend_entry.S b/arch/riscv/kernel/suspend_entry.S
+index 2d54f30..5d613c3 100644
+--- a/arch/riscv/kernel/suspend_entry.S
++++ b/arch/riscv/kernel/suspend_entry.S
+@@ -29,6 +29,7 @@ SYM_FUNC_START(__cpu_suspend_enter)
+ 	REG_S	a3, (SUSPEND_CONTEXT_REGS + PT_A3)(a0)
+ 	REG_S	a4, (SUSPEND_CONTEXT_REGS + PT_A4)(a0)
+ 	REG_S	a5, (SUSPEND_CONTEXT_REGS + PT_A5)(a0)
++#ifndef CONFIG_ARCH_RV64E
+ 	REG_S	a6, (SUSPEND_CONTEXT_REGS + PT_A6)(a0)
+ 	REG_S	a7, (SUSPEND_CONTEXT_REGS + PT_A7)(a0)
+ 	REG_S	s2, (SUSPEND_CONTEXT_REGS + PT_S2)(a0)
+@@ -41,6 +42,7 @@ SYM_FUNC_START(__cpu_suspend_enter)
+ 	REG_S	s9, (SUSPEND_CONTEXT_REGS + PT_S9)(a0)
+ 	REG_S	s10, (SUSPEND_CONTEXT_REGS + PT_S10)(a0)
+ 	REG_S	s11, (SUSPEND_CONTEXT_REGS + PT_S11)(a0)
++#endif
+ 
+ 	/* Save CSRs */
+ 	csrr	t0, CSR_EPC
+diff --git a/arch/riscv/kernel/traps.c b/arch/riscv/kernel/traps.c
+index 47afea4..e832ec0 100644
+--- a/arch/riscv/kernel/traps.c
++++ b/arch/riscv/kernel/traps.c
+@@ -327,7 +327,11 @@ asmlinkage __visible __trap_section  __no_stack_protector
+ void do_trap_ecall_u(struct pt_regs *regs)
+ {
+ 	if (user_mode(regs)) {
++#ifdef CONFIG_ARCH_RV64E
++		long syscall = regs->t0;	/* RV64E: syscall number in t0 */
++#else
+ 		long syscall = regs->a7;
++#endif
+ 
+ 		regs->epc += 4;
+ 		regs->orig_a0 = regs->a0;
+diff --git a/arch/riscv/kernel/vdso/flush_icache.S b/arch/riscv/kernel/vdso/flush_icache.S
+index 8f88422..969b5c9 100644
+--- a/arch/riscv/kernel/vdso/flush_icache.S
++++ b/arch/riscv/kernel/vdso/flush_icache.S
+@@ -11,7 +11,11 @@
+ SYM_FUNC_START(__vdso_flush_icache)
+ 	.cfi_startproc
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_RV64E
++	li t0, __NR_riscv_flush_icache
++#else
+ 	li a7, __NR_riscv_flush_icache
++#endif
+ 	ecall
+ #else
+ 	fence.i
+diff --git a/arch/riscv/kernel/vdso/getcpu.S b/arch/riscv/kernel/vdso/getcpu.S
+index 9c1bd53..7c18f5e 100644
+--- a/arch/riscv/kernel/vdso/getcpu.S
++++ b/arch/riscv/kernel/vdso/getcpu.S
+@@ -11,7 +11,11 @@
+ SYM_FUNC_START(__vdso_getcpu)
+ 	.cfi_startproc
+ 	/* For now, just do the syscall. */
++#ifdef CONFIG_ARCH_RV64E
++	li t0, __NR_getcpu
++#else
+ 	li a7, __NR_getcpu
++#endif
+ 	ecall
+ 	ret
+ 	.cfi_endproc
+diff --git a/arch/riscv/kernel/vdso/rt_sigreturn.S b/arch/riscv/kernel/vdso/rt_sigreturn.S
+index 3dc022a..09522e1 100644
+--- a/arch/riscv/kernel/vdso/rt_sigreturn.S
++++ b/arch/riscv/kernel/vdso/rt_sigreturn.S
+@@ -10,7 +10,11 @@
+ SYM_FUNC_START(__vdso_rt_sigreturn)
+ 	.cfi_startproc
+ 	.cfi_signal_frame
++#ifdef CONFIG_ARCH_RV64E
++	li t0, __NR_rt_sigreturn
++#else
+ 	li a7, __NR_rt_sigreturn
++#endif
+ 	ecall
+ 	.cfi_endproc
+ SYM_FUNC_END(__vdso_rt_sigreturn)
+diff --git a/arch/riscv/kernel/vdso/sys_hwprobe.S b/arch/riscv/kernel/vdso/sys_hwprobe.S
+index 77e57f8..c319791 100644
+--- a/arch/riscv/kernel/vdso/sys_hwprobe.S
++++ b/arch/riscv/kernel/vdso/sys_hwprobe.S
+@@ -7,7 +7,11 @@
+ .text
+ SYM_FUNC_START(riscv_hwprobe)
+ 	.cfi_startproc
++#ifdef CONFIG_ARCH_RV64E
++	li t0, __NR_riscv_hwprobe
++#else
+ 	li a7, __NR_riscv_hwprobe
++#endif
+ 	ecall
+ 	ret
+ 
+diff --git a/arch/riscv/kernel/vdso/vgetrandom-chacha.S b/arch/riscv/kernel/vdso/vgetrandom-chacha.S
+index 5f0dad8..a7654bc 100644
+--- a/arch/riscv/kernel/vdso/vgetrandom-chacha.S
++++ b/arch/riscv/kernel/vdso/vgetrandom-chacha.S
+@@ -29,6 +29,16 @@
+  *	a2: 8-byte counter input/output
+  *	a3: number of 64-byte blocks to write to output
+  */
++#ifdef CONFIG_ARCH_RV64E
++/*
++ * RV64E: ChaCha20 needs 16+ state registers — impossible with 16 GPRs.
++ * VDSO_GETRANDOM should be disabled in Kconfig for RV64E.
++ * This stub exists as a safety net.
++ */
++SYM_FUNC_START(__arch_chacha20_blocks_nostack)
++	ebreak
++SYM_FUNC_END(__arch_chacha20_blocks_nostack)
++#else
+ SYM_FUNC_START(__arch_chacha20_blocks_nostack)
+ 
+ #define output		a0
+@@ -247,3 +257,4 @@ SYM_FUNC_START(__arch_chacha20_blocks_nostack)
+ 
+ 	ret
+ SYM_FUNC_END(__arch_chacha20_blocks_nostack)
++#endif /* !CONFIG_ARCH_RV64E */
+diff --git a/arch/riscv/kvm/Kconfig b/arch/riscv/kvm/Kconfig
+index 77379f7..053d436 100644
+--- a/arch/riscv/kvm/Kconfig
++++ b/arch/riscv/kvm/Kconfig
+@@ -19,7 +19,7 @@ if VIRTUALIZATION
+ 
+ config KVM
+ 	tristate "Kernel-based Virtual Machine (KVM) support"
+-	depends on RISCV_SBI && MMU
++	depends on RISCV_SBI && MMU && !ARCH_RV64E
+ 	select HAVE_KVM_IRQCHIP
+ 	select HAVE_KVM_IRQ_ROUTING
+ 	select HAVE_KVM_MSI
+diff --git a/arch/riscv/lib/memcpy.S b/arch/riscv/lib/memcpy.S
+index 44e009e..bdc8e7c 100644
+--- a/arch/riscv/lib/memcpy.S
++++ b/arch/riscv/lib/memcpy.S
+@@ -6,6 +6,69 @@
+ #include <linux/linkage.h>
+ #include <asm/asm.h>
+ 
++#ifdef CONFIG_ARCH_RV64E
++/*
++ * RV64E memcpy: uses only x0-x15.
++ * a0=dest(return), a3=dest_ptr, a1=src, a2=count
++ * Data temps: a4, a5, t0, t1
++ * Loop bound: t2
++ */
++SYM_FUNC_START(__memcpy)
++	move a3, a0  /* Preserve return value, a3 = working dest */
++
++	/* Defer to byte-oriented copy for small sizes */
++	sltiu t0, a2, 32
++	bnez t0, 4f
++	/* Use word-oriented copy only if low-order bits match */
++	andi t0, a3, SZREG-1
++	andi t1, a1, SZREG-1
++	bne t0, t1, 4f
++
++	beqz t0, 2f  /* Skip if already aligned */
++	/* Round to nearest word-aligned address */
++	andi t0, a1, ~(SZREG-1)
++	addi t0, t0, SZREG
++	sub t1, t0, a1
++1:
++	lb a4, 0(a1)
++	addi a1, a1, 1
++	sb a4, 0(a3)
++	addi a3, a3, 1
++	bltu a1, t0, 1b
++	sub a2, a2, t1  /* Update count */
++
++2:
++	andi t0, a2, ~((4*SZREG)-1)
++	beqz t0, 4f
++	add t2, a1, t0
++3:
++	REG_L a4,       0(a1)
++	REG_L a5,   SZREG(a1)
++	REG_L t0, 2*SZREG(a1)
++	REG_L t1, 3*SZREG(a1)
++	REG_S a4,       0(a3)
++	REG_S a5,   SZREG(a3)
++	REG_S t0, 2*SZREG(a3)
++	REG_S t1, 3*SZREG(a3)
++	addi a1, a1, 4*SZREG
++	addi a3, a3, 4*SZREG
++	bltu a1, t2, 3b
++	andi a2, a2, (4*SZREG)-1  /* Update count */
++
++4:
++	/* Handle trailing misalignment */
++	beqz a2, 6f
++	add t2, a1, a2
++5:
++	lb a4, 0(a1)
++	addi a1, a1, 1
++	sb a4, 0(a3)
++	addi a3, a3, 1
++	bltu a1, t2, 5b
++6:
++	ret
++SYM_FUNC_END(__memcpy)
++#else /* !CONFIG_ARCH_RV64E */
+ /* void *memcpy(void *, const void *, size_t) */
+ SYM_FUNC_START(__memcpy)
+ 	move t6, a0  /* Preserve return value */
+@@ -105,6 +168,7 @@ SYM_FUNC_START(__memcpy)
+ 6:
+ 	ret
+ SYM_FUNC_END(__memcpy)
++#endif /* CONFIG_ARCH_RV64E */
+ SYM_FUNC_ALIAS_WEAK(memcpy, __memcpy)
+ SYM_FUNC_ALIAS(__pi_memcpy, __memcpy)
+ SYM_FUNC_ALIAS(__pi___memcpy, __memcpy)
+diff --git a/arch/riscv/lib/memmove.S b/arch/riscv/lib/memmove.S
+index cb3e2e7..f282edf 100644
+--- a/arch/riscv/lib/memmove.S
++++ b/arch/riscv/lib/memmove.S
+@@ -6,6 +6,126 @@
+ #include <linux/linkage.h>
+ #include <asm/asm.h>
+ 
++#ifdef CONFIG_ARCH_RV64E
++/*
++ * RV64E memmove: uses only x0-x15.
++ * Handles overlapping regions via direction detection.
++ * Regs: a0=dest(return), a1=src, a2=count
++ *        a3=working_dest, a4=src_end/temp, a5=dest_end
++ *        t0,t1,t2=temps
++ */
++SYM_FUNC_START(__memmove)
++	beq  a0, a1, .Lrve_done
++	beqz a2, .Lrve_done
++
++	add  a5, a0, a2		/* a5 = dest end (absolute, never changes) */
++
++	/* If dest <= src or dest >= src+count, forward copy is safe */
++	bleu a0, a1, .Lrve_forward
++	add  t0, a1, a2
++	bgeu a0, t0, .Lrve_forward
++
++	/*
++	 * Reverse copy (dest overlaps src from above).
++	 * Copy from end to start.
++	 */
++	mv   a3, a5			/* a3 = dest ptr (starts at end) */
++	add  a4, a1, a2		/* a4 = src ptr (starts at end) */
++
++	/* Check co-alignment for word-sized reverse copy */
++	xor  t0, a3, a4
++	andi t0, t0, SZREG-1
++	bnez t0, .Lrve_rev_byte	/* Not co-aligned, byte copy */
++
++	/* Byte-copy tail until aligned */
++	andi t0, a3, SZREG-1
++	beqz t0, .Lrve_rev_words
++.Lrve_rev_align:
++	addi a4, a4, -1
++	addi a3, a3, -1
++	lb   t0, 0(a4)
++	sb   t0, 0(a3)
++	beq  a3, a0, .Lrve_done
++	andi t0, a3, SZREG-1
++	bnez t0, .Lrve_rev_align
++
++.Lrve_rev_words:
++	/* Word-copy the bulk (a3 and a4 are now word-aligned) */
++	sub  t0, a3, a0		/* remaining bytes */
++	andi t0, t0, ~(SZREG-1)	/* round down to words */
++	beqz t0, .Lrve_rev_byte
++	sub  t1, a3, t0		/* t1 = word-copy stop point */
++.Lrve_rev_wloop:
++	addi a4, a4, -SZREG
++	addi a3, a3, -SZREG
++	REG_L t0, 0(a4)
++	REG_S t0, 0(a3)
++	bgtu a3, t1, .Lrve_rev_wloop
++
++.Lrve_rev_byte:
++	beq  a3, a0, .Lrve_done
++.Lrve_rev_bloop:
++	addi a4, a4, -1
++	addi a3, a3, -1
++	lb   t0, 0(a4)
++	sb   t0, 0(a3)
++	bne  a3, a0, .Lrve_rev_bloop
++	j    .Lrve_done
++
++.Lrve_forward:
++	/*
++	 * Forward copy (no overlap or dest < src).
++	 */
++	mv   a3, a0			/* a3 = working dest */
++
++	/* Check co-alignment for word-sized forward copy */
++	xor  t0, a3, a1
++	andi t0, t0, SZREG-1
++	bnez t0, .Lrve_fwd_byte	/* Not co-aligned, byte copy */
++
++	/* Byte-copy head until aligned */
++	andi t0, a1, SZREG-1
++	beqz t0, .Lrve_fwd_words
++	andi t0, a1, ~(SZREG-1)
++	addi t0, t0, SZREG		/* t0 = next aligned src addr */
++.Lrve_fwd_align:
++	lb   t1, 0(a1)
++	sb   t1, 0(a3)
++	addi a1, a1, 1
++	addi a3, a3, 1
++	bltu a1, t0, .Lrve_fwd_align
++
++.Lrve_fwd_words:
++	/* Word-copy the bulk */
++	sub  t0, a5, a3		/* remaining bytes */
++	andi t0, t0, ~(SZREG-1)	/* round down to words */
++	beqz t0, .Lrve_fwd_byte
++	add  t2, a1, t0		/* t2 = word-copy end (src) */
++.Lrve_fwd_wloop:
++	REG_L t0, 0(a1)
++	REG_S t0, 0(a3)
++	addi a1, a1, SZREG
++	addi a3, a3, SZREG
++	bltu a1, t2, .Lrve_fwd_wloop
++
++.Lrve_fwd_byte:
++	beq  a3, a5, .Lrve_done
++.Lrve_fwd_bloop:
++	lb   t0, 0(a1)
++	sb   t0, 0(a3)
++	addi a1, a1, 1
++	addi a3, a3, 1
++	bne  a3, a5, .Lrve_fwd_bloop
++
++.Lrve_done:
++	ret
++SYM_FUNC_END(__memmove)
++SYM_FUNC_ALIAS_WEAK(memmove, __memmove)
++SYM_FUNC_ALIAS(__pi_memmove, __memmove)
++SYM_FUNC_ALIAS(__pi___memmove, __memmove)
++
++#else /* !CONFIG_ARCH_RV64E */
++
+ SYM_FUNC_START(__memmove)
+ 	/*
+ 	 * Returns
+@@ -315,3 +435,4 @@ SYM_FUNC_END(__memmove)
+ SYM_FUNC_ALIAS_WEAK(memmove, __memmove)
+ SYM_FUNC_ALIAS(__pi_memmove, __memmove)
+ SYM_FUNC_ALIAS(__pi___memmove, __memmove)
++#endif /* CONFIG_ARCH_RV64E */
+diff --git a/arch/riscv/lib/strcmp.S b/arch/riscv/lib/strcmp.S
+index 65027e7..2666736 100644
+--- a/arch/riscv/lib/strcmp.S
++++ b/arch/riscv/lib/strcmp.S
+@@ -8,8 +8,10 @@
+ /* int strcmp(const char *cs, const char *ct) */
+ SYM_FUNC_START(strcmp)
+ 
++#ifndef CONFIG_ARCH_RV64E
+ 	__ALTERNATIVE_CFG("nop", "j strcmp_zbb", 0, RISCV_ISA_EXT_ZBB,
+ 		IS_ENABLED(CONFIG_RISCV_ISA_ZBB) && IS_ENABLED(CONFIG_TOOLCHAIN_HAS_ZBB))
++#endif
+ 
+ 	/*
+ 	 * Returns
+@@ -44,7 +46,7 @@ SYM_FUNC_START(strcmp)
+  * The code was published as part of the bitmanip manual
+  * in Appendix A.
+  */
+-#if defined(CONFIG_RISCV_ISA_ZBB) && defined(CONFIG_TOOLCHAIN_HAS_ZBB)
++#if defined(CONFIG_RISCV_ISA_ZBB) && defined(CONFIG_TOOLCHAIN_HAS_ZBB) && !defined(CONFIG_ARCH_RV64E)
+ strcmp_zbb:
+ 
+ .option push
+diff --git a/arch/riscv/lib/strlen.S b/arch/riscv/lib/strlen.S
+index eb4d2b7..56a40c5 100644
+--- a/arch/riscv/lib/strlen.S
++++ b/arch/riscv/lib/strlen.S
+@@ -8,8 +8,10 @@
+ /* int strlen(const char *s) */
+ SYM_FUNC_START(strlen)
+ 
++#ifndef CONFIG_ARCH_RV64E
+ 	__ALTERNATIVE_CFG("nop", "j strlen_zbb", 0, RISCV_ISA_EXT_ZBB,
+ 		IS_ENABLED(CONFIG_RISCV_ISA_ZBB) && IS_ENABLED(CONFIG_TOOLCHAIN_HAS_ZBB))
++#endif
+ 
+ 	/*
+ 	 * Returns
+@@ -34,7 +36,7 @@ SYM_FUNC_START(strlen)
+ /*
+  * Variant of strlen using the ZBB extension if available
+  */
+-#if defined(CONFIG_RISCV_ISA_ZBB) && defined(CONFIG_TOOLCHAIN_HAS_ZBB)
++#if defined(CONFIG_RISCV_ISA_ZBB) && defined(CONFIG_TOOLCHAIN_HAS_ZBB) && !defined(CONFIG_ARCH_RV64E)
+ strlen_zbb:
+ 
+ #ifdef CONFIG_CPU_BIG_ENDIAN
+diff --git a/arch/riscv/lib/strncmp.S b/arch/riscv/lib/strncmp.S
+index 062000c..b9f3fbb 100644
+--- a/arch/riscv/lib/strncmp.S
++++ b/arch/riscv/lib/strncmp.S
+@@ -8,8 +8,10 @@
+ /* int strncmp(const char *cs, const char *ct, size_t count) */
+ SYM_FUNC_START(strncmp)
+ 
++#ifndef CONFIG_ARCH_RV64E
+ 	__ALTERNATIVE_CFG("nop", "j strncmp_zbb", 0, RISCV_ISA_EXT_ZBB,
+ 		IS_ENABLED(CONFIG_RISCV_ISA_ZBB) && IS_ENABLED(CONFIG_TOOLCHAIN_HAS_ZBB))
++#endif
+ 
+ 	/*
+ 	 * Returns
+@@ -47,7 +49,7 @@ SYM_FUNC_START(strncmp)
+ /*
+  * Variant of strncmp using the ZBB extension if available
+  */
+-#if defined(CONFIG_RISCV_ISA_ZBB) && defined(CONFIG_TOOLCHAIN_HAS_ZBB)
++#if defined(CONFIG_RISCV_ISA_ZBB) && defined(CONFIG_TOOLCHAIN_HAS_ZBB) && !defined(CONFIG_ARCH_RV64E)
+ strncmp_zbb:
+ 
+ .option push
+diff --git a/arch/riscv/lib/uaccess.S b/arch/riscv/lib/uaccess.S
+index 4efea1b..907b0ac 100644
+--- a/arch/riscv/lib/uaccess.S
++++ b/arch/riscv/lib/uaccess.S
+@@ -25,6 +25,21 @@ EXPORT_SYMBOL(__asm_copy_to_user)
+ SYM_FUNC_ALIAS(__asm_copy_from_user, __asm_copy_to_user)
+ EXPORT_SYMBOL(__asm_copy_from_user)
+ 
++#ifdef CONFIG_ARCH_RV64E
++SYM_FUNC_START(fallback_scalar_usercopy)
++	/* RV64E: t6 doesn't exist, use stack for ra */
++	addi	sp, sp, -SZREG
++	REG_S	ra, 0(sp)
++	li	t0, SR_SUM
++	csrs	CSR_STATUS, t0
++	call	fallback_scalar_usercopy_sum_enabled
++	li	t0, SR_SUM
++	csrc	CSR_STATUS, t0
++	REG_L	ra, 0(sp)
++	addi	sp, sp, SZREG
++	ret
++SYM_FUNC_END(fallback_scalar_usercopy)
++#else
+ SYM_FUNC_START(fallback_scalar_usercopy)
+ 	/* Enable access to user memory */
+ 	li	t6, SR_SUM
+@@ -39,6 +54,7 @@ SYM_FUNC_START(fallback_scalar_usercopy)
+ 	csrc 	CSR_STATUS, t6
+ 	ret
+ SYM_FUNC_END(fallback_scalar_usercopy)
++#endif
+ 
+ SYM_FUNC_START(__asm_copy_to_user_sum_enabled)
+ #ifdef CONFIG_RISCV_ISA_V
+@@ -53,6 +69,72 @@ SYM_FUNC_ALIAS(__asm_copy_from_user_sum_enabled, __asm_copy_to_user_sum_enabled)
+ EXPORT_SYMBOL(__asm_copy_from_user_sum_enabled)
+ EXPORT_SYMBOL(__asm_copy_to_user_sum_enabled)
+ 
++#ifdef CONFIG_ARCH_RV64E
++/*
++ * RV64E scalar usercopy: uses only x0-x15.
++ * Terminal address saved on stack for fixup.
++ * 2-word unrolled aligned copy, byte-only for misaligned.
++ */
++SYM_FUNC_START(fallback_scalar_usercopy_sum_enabled)
++	/* Save terminal address on stack for fixup */
++	addi	sp, sp, -SZREG
++	add	t0, a0, a2
++	REG_S	t0, 0(sp)		/* terminal addr for fixup */
++
++	/* t0 = end of dst */
++	/* Use byte copy if too small */
++	li	a3, 3*SZREG-1
++	bltu	a2, a3, .Lrve_byte_copy_tail
++
++	/* Align dst to word boundary */
++	addi	t1, a0, SZREG-1
++	andi	t1, t1, ~(SZREG-1)
++	beq	a0, t1, .Lrve_skip_align
++1:
++	fixup lb      a5, 0(a1), 10f
++	addi	a1, a1, 1
++	fixup sb      a5, 0(a0), 10f
++	addi	a0, a0, 1
++	bltu	a0, t1, 1b
++
++.Lrve_skip_align:
++	/* Check alignment of src */
++	andi	a3, a1, SZREG-1
++	bnez	a3, .Lrve_byte_copy_tail	/* misaligned: byte copy */
++
++	/* 2-word unrolled aligned copy */
++	addi	t0, t0, -(2*SZREG)
++2:
++	fixup REG_L   a4,       0(a1), 10f
++	fixup REG_L   a5,   SZREG(a1), 10f
++	fixup REG_S   a4,       0(a0), 10f
++	fixup REG_S   a5,   SZREG(a0), 10f
++	addi	a0, a0, 2*SZREG
++	addi	a1, a1, 2*SZREG
++	bleu	a0, t0, 2b
++
++	addi	t0, t0, 2*SZREG
++
++.Lrve_byte_copy_tail:
++	bgeu	a0, t0, .Lrve_out
++4:
++	fixup lb      a5, 0(a1), 10f
++	addi	a1, a1, 1
++	fixup sb      a5, 0(a0), 10f
++	addi	a0, a0, 1
++	bltu	a0, t0, 4b
++
++.Lrve_out:
++	addi	sp, sp, SZREG
++	li	a0, 0
++	ret
++10:
++	REG_L	t0, 0(sp)
++	addi	sp, sp, SZREG
++	sub	a0, t0, a0
++	ret
++SYM_FUNC_END(fallback_scalar_usercopy_sum_enabled)
++#else /* !CONFIG_ARCH_RV64E */
+ SYM_FUNC_START(fallback_scalar_usercopy_sum_enabled)
+ 	/*
+ 	 * Save the terminal address which will be used to compute the number
+@@ -213,7 +295,64 @@ SYM_FUNC_START(fallback_scalar_usercopy_sum_enabled)
+ 	sub a0, t5, a0
+ 	ret
+ SYM_FUNC_END(fallback_scalar_usercopy_sum_enabled)
++#endif /* CONFIG_ARCH_RV64E */
+ 
++#ifdef CONFIG_ARCH_RV64E
++SYM_FUNC_START(__clear_user)
++	/*
++	 * RV64E: t6 doesn't exist. Recompute SR_SUM constant each time
++	 * instead of keeping it in a register across the function.
++	 */
++
++	/* Enable access to user memory */
++	li	t0, SR_SUM
++	csrs	CSR_STATUS, t0
++
++	add	a3, a0, a1
++	addi	t0, a0, SZREG-1
++	andi	t1, a3, ~(SZREG-1)
++	andi	t0, t0, ~(SZREG-1)
++	/*
++	 * a3: terminal address of target region
++	 * t0: lowest doubleword-aligned address in target region
++	 * t1: highest doubleword-aligned address in target region
++	 */
++	bgeu	t0, t1, 2f
++	bltu	a0, t0, 4f
++1:
++	fixup REG_S, zero, (a0), 11f
++	addi	a0, a0, SZREG
++	bltu	a0, t1, 1b
++2:
++	bltu	a0, a3, 5f
++
++3:
++	/* Disable access to user memory */
++	li	t0, SR_SUM
++	csrc	CSR_STATUS, t0
++	li	a0, 0
++	ret
++4: /* Edge case: unalignment */
++	fixup sb, zero, (a0), 11f
++	addi	a0, a0, 1
++	bltu	a0, t0, 4b
++	j	1b
++5: /* Edge case: remainder */
++	fixup sb, zero, (a0), 11f
++	addi	a0, a0, 1
++	bltu	a0, a3, 5b
++	j	3b
++
++	/* Exception fixup code */
++11:
++	/* Disable access to user memory */
++	li	t0, SR_SUM
++	csrc	CSR_STATUS, t0
++	sub	a0, a3, a0
++	ret
++SYM_FUNC_END(__clear_user)
++EXPORT_SYMBOL(__clear_user)
++#else
+ SYM_FUNC_START(__clear_user)
+ 
+ 	/* Enable access to user memory */
+@@ -262,3 +401,4 @@ SYM_FUNC_START(__clear_user)
+ 	ret
+ SYM_FUNC_END(__clear_user)
+ EXPORT_SYMBOL(__clear_user)
++#endif
