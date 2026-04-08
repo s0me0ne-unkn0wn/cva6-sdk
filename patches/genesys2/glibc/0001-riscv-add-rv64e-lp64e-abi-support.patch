@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dmitry Sinyavin <dmitry@sinyavin.dev>
+Date: Tue, 8 Apr 2026 20:00:00 +0200
+Subject: [PATCH] riscv: add RV64E (lp64e) ABI support
+
+Add support for the RV64E reduced register set (16 GPRs) and the
+lp64e/ilp32e ABIs to glibc's RISC-V port.
+
+This patch handles the build system and ABI plumbing:
+- Detect __riscv_e in preconfigure and define RISCV_ABI_RVE
+- Override integer ABI from lp64 to lp64e (or ilp32 to ilp32e) when
+  targeting RVE
+- Set up SLIBDIR/RTLDDIR paths for lp64e and ilp32e
+- Register the ld-linux-riscv64-lp64e.so.1 dynamic linker name
+- Add lp64e/ilp32e to the abi-variants list with proper conditions
+- Add library search paths for the new ABIs
+
+The assembly-level changes (syscall ABI, register save/restore, etc.)
+are in a separate patch.
+
+Signed-off-by: Dmitry Sinyavin <dmitry@sinyavin.dev>
+---
+ config.h.in                                 |  3 ++
+ sysdeps/riscv/preconfigure                  | 10 +++++
+ sysdeps/riscv/preconfigure.ac               |  7 ++++
+ sysdeps/unix/sysv/linux/riscv/Makefile      | 10 +++--
+ sysdeps/unix/sysv/linux/riscv/configure     | 41 ++++++++++++++++++++
+ sysdeps/unix/sysv/linux/riscv/configure.ac  | 22 +++++++++++
+ sysdeps/unix/sysv/linux/riscv/dl-cache.h    |  2 +
+ sysdeps/unix/sysv/linux/riscv/shlib-versions|  3 ++
+ 8 files changed, 95 insertions(+), 3 deletions(-)
+
+--- a/sysdeps/riscv/preconfigure.ac
++++ b/sysdeps/riscv/preconfigure.ac
+@@ -55,10 +55,15 @@
+ 	;;
+     esac
+
++    rve=`$CC $CFLAGS $CPPFLAGS -E -dM -xc /dev/null | grep '#define __riscv_e ' | cut -d' ' -f2`
++
+     base_machine=riscv
+     machine=riscv/rv$xlen/$float_machine
+
+     AC_DEFINE_UNQUOTED([RISCV_ABI_XLEN], [$xlen])
+     AC_DEFINE_UNQUOTED([RISCV_ABI_FLEN], [$abi_flen])
++    if test "$rve" = "__riscv_e"; then
++      AC_DEFINE([RISCV_ABI_RVE], [1])
++    fi
+     ;;
+ esac
+--- a/sysdeps/riscv/preconfigure
++++ b/sysdeps/riscv/preconfigure
+@@ -55,6 +55,8 @@
+ 	;;
+     esac
+
++    rve=`$CC $CFLAGS $CPPFLAGS -E -dM -xc /dev/null | grep '#define __riscv_e ' | cut -d' ' -f2`
++
+     base_machine=riscv
+     machine=riscv/rv$xlen/$float_machine
+
+@@ -62,6 +64,10 @@
+
+     printf "%s\n" "#define RISCV_ABI_FLEN $abi_flen" >>confdefs.h
+
++    if test "$rve" = "__riscv_e"; then
++      printf "%s\n" "#define RISCV_ABI_RVE 1" >>confdefs.h
++    fi
++
+     ;;
+ esac
+
+--- a/config.h.in
++++ b/config.h.in
+@@ -128,6 +128,9 @@
+ /* RISC-V floating-point ABI for ld.so.  */
+ #undef RISCV_ABI_FLEN
+
++/* RISC-V RVE (reduced register set) ABI.  */
++#undef RISCV_ABI_RVE
++
+ /* LOONGARCH integer ABI for ld.so.  */
+ #undef LOONGARCH_ABI_GRLEN
+
+--- a/sysdeps/unix/sysv/linux/riscv/configure.ac
++++ b/sysdeps/unix/sysv/linux/riscv/configure.ac
+@@ -30,15 +30,35 @@
+   AC_MSG_ERROR([Unable to determine floating-point ABI])
+ fi
+
++dnl RV64E: override int ABI from lp64 to lp64e
++libc_cv_riscv_rve=no
++AC_EGREP_CPP(yes, [#ifdef __riscv_e
++		   yes
++		   #endif
++  ],libc_cv_riscv_rve=yes)
++if test "$libc_cv_riscv_rve" = yes; then
++  if test "$libc_cv_riscv_int_abi" = lp64; then
++    libc_cv_riscv_int_abi=lp64e
++  elif test "$libc_cv_riscv_int_abi" = ilp32; then
++    libc_cv_riscv_int_abi=ilp32e
++  fi
++fi
++
+ LIBC_CONFIG_VAR([default-abi], [$libc_cv_riscv_int_abi$libc_cv_riscv_float_abi])
+
+ case $libc_cv_riscv_int_abi$libc_cv_riscv_float_abi-$machine in
++lp64e-riscv/rv64/*)
++  LIBC_SLIBDIR_RTLDDIR([lib64/lp64e], [lib])
++  ;;
+ lp64-riscv/rv64/*)
+   LIBC_SLIBDIR_RTLDDIR([lib64/lp64], [lib])
+   ;;
+ lp64d-riscv/rv64/*)
+   LIBC_SLIBDIR_RTLDDIR([lib64/lp64d], [lib])
+   ;;
++ilp32e-riscv/rv32/*)
++  LIBC_SLIBDIR_RTLDDIR([lib32/ilp32e], [lib])
++  ;;
+ ilp32-riscv/rv32/*)
+   LIBC_SLIBDIR_RTLDDIR([lib32/ilp32], [lib])
+   ;;
+--- a/sysdeps/unix/sysv/linux/riscv/configure
++++ b/sysdeps/unix/sysv/linux/riscv/configure
+@@ -205,10 +205,48 @@
+   as_fn_error $? "Unable to determine floating-point ABI" "$LINENO" 5
+ fi
+
++# RV64E: override int ABI from lp64 to lp64e
++libc_cv_riscv_rve=no
++cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++/* end confdefs.h.  */
++#ifdef __riscv_e
++		   yes
++		   #endif
++
++_ACEOF
++if (eval "$ac_cpp conftest.$ac_ext") 2>&5 |
++  $EGREP_TRADITIONAL "yes" >/dev/null 2>&1
++then :
++  libc_cv_riscv_rve=yes
++fi
++rm -rf conftest*
++
++if test "$libc_cv_riscv_rve" = yes; then
++  if test "$libc_cv_riscv_int_abi" = lp64; then
++    libc_cv_riscv_int_abi=lp64e
++  elif test "$libc_cv_riscv_int_abi" = ilp32; then
++    libc_cv_riscv_int_abi=ilp32e
++  fi
++fi
++
+ config_vars="$config_vars
+ default-abi = $libc_cv_riscv_int_abi$libc_cv_riscv_float_abi"
+
+ case $libc_cv_riscv_int_abi$libc_cv_riscv_float_abi-$machine in
++lp64e-riscv/rv64/*)
++  test -n "$libc_cv_slibdir" ||
++case "$prefix" in
++/usr | /usr/)
++  libc_cv_slibdir='/lib64/lp64e'
++  libc_cv_rtlddir='/lib'
++  if test "$libdir" = '${exec_prefix}/lib'; then
++    libdir='${exec_prefix}/lib64/lp64e';
++    # Locale data can be shared between 32-bit and 64-bit libraries.
++    libc_cv_complocaledir='${exec_prefix}/lib/locale'
++  fi
++  ;;
++esac
++  ;;
+ lp64-riscv/rv64/*)
+   test -n "$libc_cv_slibdir" ||
+ case "$prefix" in
+--- a/sysdeps/unix/sysv/linux/riscv/shlib-versions
++++ b/sysdeps/unix/sysv/linux/riscv/shlib-versions
+@@ -1,6 +1,9 @@
+ %if RISCV_ABI_XLEN == 64 && RISCV_ABI_FLEN == 64
+ DEFAULT		GLIBC_2.27
+ ld=ld-linux-riscv64-lp64d.so.1
++%elif RISCV_ABI_XLEN == 64 && RISCV_ABI_FLEN == 0 && defined(RISCV_ABI_RVE)
++DEFAULT		GLIBC_2.27
++ld=ld-linux-riscv64-lp64e.so.1
+ %elif RISCV_ABI_XLEN == 64 && RISCV_ABI_FLEN == 0
+ DEFAULT		GLIBC_2.27
+ ld=ld-linux-riscv64-lp64.so.1
+--- a/sysdeps/unix/sysv/linux/riscv/Makefile
++++ b/sysdeps/unix/sysv/linux/riscv/Makefile
+@@ -15,13 +15,15 @@
+ gen-as-const-headers += ucontext_i.sym
+ endif
+
+-abi-variants := ilp32 ilp32d lp64 lp64d
++abi-variants := ilp32 ilp32e ilp32d lp64 lp64e lp64d
+
+ ifeq (,$(filter $(default-abi),$(abi-variants)))
+ $(error Unknown ABI $(default-abi), must be one of $(abi-variants))
+ endif
+
+-abi-ilp32-condition   := __WORDSIZE == 32 && defined __riscv_float_abi_soft
++abi-ilp32-condition   := __WORDSIZE == 32 && defined __riscv_float_abi_soft && !defined __riscv_e
++abi-ilp32e-condition  := __WORDSIZE == 32 && defined __riscv_float_abi_soft && defined __riscv_e
+ abi-ilp32d-condition  := __WORDSIZE == 32 && defined __riscv_float_abi_double
+-abi-lp64-condition    := __WORDSIZE == 64 && defined __riscv_float_abi_soft
++abi-lp64-condition    := __WORDSIZE == 64 && defined __riscv_float_abi_soft && !defined __riscv_e
++abi-lp64e-condition   := __WORDSIZE == 64 && defined __riscv_float_abi_soft && defined __riscv_e
+ abi-lp64d-condition   := __WORDSIZE == 64 && defined __riscv_float_abi_double
+--- a/sysdeps/unix/sysv/linux/riscv/dl-cache.h
++++ b/sysdeps/unix/sysv/linux/riscv/dl-cache.h
+@@ -53,8 +53,10 @@
+     {									\
+       static const char* lib_dirs[] = {					\
+ 	"/lib64/lp64d",							\
++	"/lib64/lp64e",							\
+ 	"/lib64/lp64",							\
+ 	"/lib32/ilp32d",						\
++	"/lib32/ilp32e",						\
+ 	"/lib32/ilp32",							\
+ 	NULL,								\
+       };								\

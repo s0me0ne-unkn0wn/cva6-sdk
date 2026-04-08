@@ -1,0 +1,159 @@
+From: Dmitry Sinyavin <dmitry.sinyavin@gmail.com>
+Date: Tue, 8 Apr 2026 00:00:00 +0000
+Subject: [PATCH] riscv: add RVE PLT generation support
+
+Upstream binutils refuses to generate PLT entries for RVE targets because
+the standard PLT stub uses register t3 (x28), which does not exist in
+RV64E (only x0-x15 are available).
+
+Implement RVE-compatible PLT header and PLT entry sequences that use
+only t0 (x5), t1 (x6), and t2 (x7).
+
+PLT entry (per function, 4 instructions = 16 bytes):
+
+  auipc  t1, %hi(GOT[N])
+  ld     t2, %lo(GOT[N])(t1)    # t2 = resolved addr or PLT header
+  addi   t1, t1, %lo(GOT[N])    # t1 = &GOT[N]  (passed to PLT header)
+  jalr   t0, t2                  # jump; t0 = return addr (unused)
+
+Key difference from standard: t1 carries &GOT[N] into the PLT header,
+allowing the header to compute the relocation index without t3.
+
+PLT header (resolver trampoline, 8 instructions = 32 bytes):
+
+  auipc  t0, %hi(.got.plt)
+  addi   t0, t0, %lo(.got.plt)  # t0 = .got.plt base
+  sub    t1, t1, t0              # t1 = &GOT[N] - base = (N+2)*8
+  addi   t1, t1, -16            # t1 = N*8  (subtract GOTPLT_HEADER_SIZE)
+  ld     t2, 0(t0)              # t2 = resolver address
+  ld     t0, 8(t0)              # t0 = link_map
+  jr     t2
+  nop
+
+After the header: t0 = link_map, t1 = N*PTRSIZE -- same encoding as
+standard. _dl_runtime_resolve computes
+reloc_offset = t1 * 3 = N * 24 = N * sizeof(Elf64_Rela).
+
+Signed-off-by: Dmitry Sinyavin <dmitry.sinyavin@gmail.com>
+---
+ bfd/elfnn-riscv.c | 88 ++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 62 insertions(+), 26 deletions(-)
+
+--- a/bfd/elfnn-riscv.c
++++ b/bfd/elfnn-riscv.c
+@@ -323,31 +323,47 @@
+   bfd_vma gotplt_offset_high = RISCV_PCREL_HIGH_PART (gotplt_addr, addr);
+   bfd_vma gotplt_offset_low = RISCV_PCREL_LOW_PART (gotplt_addr, addr);
+
+-  /* RVE has no t3 register, so this won't work, and is not supported.  */
+   if (elf_elfheader (output_bfd)->e_flags & EF_RISCV_RVE)
+     {
+-      _bfd_error_handler (_("%pB: warning: RVE PLT generation not supported"),
+-			  output_bfd);
+-      return false;
++      /* RVE PLT header using only t0, t1, t2:
++	 auipc  t0, %hi(.got.plt)
++	 addi   t0, t0, %lo(.got.plt)  # t0 = .got.plt base
++	 sub    t1, t1, t0              # t1 = &GOT[N] - base = (N+2)*8
++	 addi   t1, t1, -16            # t1 = N*8  (subtract GOTPLT_HEADER_SIZE)
++	 l[w|d] t2, 0(t0)              # t2 = resolver address
++	 l[w|d] t0, 8(t0)              # t0 = link_map
++	 jr     t2
++	 nop  */
++
++      entry[0] = RISCV_UTYPE (AUIPC, X_T0, gotplt_offset_high);
++      entry[1] = RISCV_ITYPE (ADDI, X_T0, X_T0, gotplt_offset_low);
++      entry[2] = RISCV_RTYPE (SUB, X_T1, X_T1, X_T0);
++      entry[3] = RISCV_ITYPE (ADDI, X_T1, X_T1, (uint32_t) -GOTPLT_HEADER_SIZE);
++      entry[4] = RISCV_ITYPE (LREG, X_T2, X_T0, 0);
++      entry[5] = RISCV_ITYPE (LREG, X_T0, X_T0, RISCV_ELF_WORD_BYTES);
++      entry[6] = RISCV_ITYPE (JALR, 0, X_T2, 0);
++      entry[7] = RISCV_NOP;
++    }
++  else
++    {
++      /* auipc  t2, %hi(.got.plt)
++	 sub    t1, t1, t3		 # shifted .got.plt offset + hdr size + 12
++	 l[w|d] t3, %lo(.got.plt)(t2)   # _dl_runtime_resolve
++	 addi   t1, t1, -(hdr size + 12) # shifted .got.plt offset
++	 addi   t0, t2, %lo(.got.plt)   # &.got.plt
++	 srli   t1, t1, log2(16/PTRSIZE) # .got.plt offset
++	 l[w|d] t0, PTRSIZE(t0)	 # link map
++	 jr	t3  */
++
++      entry[0] = RISCV_UTYPE (AUIPC, X_T2, gotplt_offset_high);
++      entry[1] = RISCV_RTYPE (SUB, X_T1, X_T1, X_T3);
++      entry[2] = RISCV_ITYPE (LREG, X_T3, X_T2, gotplt_offset_low);
++      entry[3] = RISCV_ITYPE (ADDI, X_T1, X_T1, (uint32_t) -(PLT_HEADER_SIZE + 12));
++      entry[4] = RISCV_ITYPE (ADDI, X_T0, X_T2, gotplt_offset_low);
++      entry[5] = RISCV_ITYPE (SRLI, X_T1, X_T1, 4 - RISCV_ELF_LOG_WORD_BYTES);
++      entry[6] = RISCV_ITYPE (LREG, X_T0, X_T0, RISCV_ELF_WORD_BYTES);
++      entry[7] = RISCV_ITYPE (JALR, 0, X_T3, 0);
+     }
+-
+-  /* auipc  t2, %hi(.got.plt)
+-     sub    t1, t1, t3		     # shifted .got.plt offset + hdr size + 12
+-     l[w|d] t3, %lo(.got.plt)(t2)    # _dl_runtime_resolve
+-     addi   t1, t1, -(hdr size + 12) # shifted .got.plt offset
+-     addi   t0, t2, %lo(.got.plt)    # &.got.plt
+-     srli   t1, t1, log2(16/PTRSIZE) # .got.plt offset
+-     l[w|d] t0, PTRSIZE(t0)	     # link map
+-     jr	    t3  */
+-
+-  entry[0] = RISCV_UTYPE (AUIPC, X_T2, gotplt_offset_high);
+-  entry[1] = RISCV_RTYPE (SUB, X_T1, X_T1, X_T3);
+-  entry[2] = RISCV_ITYPE (LREG, X_T3, X_T2, gotplt_offset_low);
+-  entry[3] = RISCV_ITYPE (ADDI, X_T1, X_T1, (uint32_t) -(PLT_HEADER_SIZE + 12));
+-  entry[4] = RISCV_ITYPE (ADDI, X_T0, X_T2, gotplt_offset_low);
+-  entry[5] = RISCV_ITYPE (SRLI, X_T1, X_T1, 4 - RISCV_ELF_LOG_WORD_BYTES);
+-  entry[6] = RISCV_ITYPE (LREG, X_T0, X_T0, RISCV_ELF_WORD_BYTES);
+-  entry[7] = RISCV_ITYPE (JALR, 0, X_T3, 0);
+
+   return true;
+ }
+@@ -358,23 +374,31 @@
+ riscv_make_plt_entry (bfd *output_bfd, bfd_vma got, bfd_vma addr,
+ 		      uint32_t *entry)
+ {
+-  /* RVE has no t3 register, so this won't work, and is not supported.  */
+   if (elf_elfheader (output_bfd)->e_flags & EF_RISCV_RVE)
+     {
+-      _bfd_error_handler (_("%pB: warning: RVE PLT generation not supported"),
+-			  output_bfd);
+-      return false;
++      /* RVE PLT entry using t0, t1, t2:
++	 auipc  t1, %hi(GOT[N])
++	 l[w|d] t2, %lo(GOT[N])(t1)   # t2 = resolved addr or PLT header
++	 addi   t1, t1, %lo(GOT[N])   # t1 = &GOT[N]
++	 jalr   t0, t2                 # jump; t0 = return addr (unused)  */
++
++      entry[0] = RISCV_UTYPE (AUIPC, X_T1, RISCV_PCREL_HIGH_PART (got, addr));
++      entry[1] = RISCV_ITYPE (LREG,  X_T2, X_T1, RISCV_PCREL_LOW_PART (got, addr));
++      entry[2] = RISCV_ITYPE (ADDI, X_T1, X_T1, RISCV_PCREL_LOW_PART (got, addr));
++      entry[3] = RISCV_ITYPE (JALR, X_T0, X_T2, 0);
++    }
++  else
++    {
++      /* auipc  t3, %hi(.got.plt entry)
++	 l[w|d] t3, %lo(.got.plt entry)(t3)
++	 jalr   t1, t3
++	 nop  */
++
++      entry[0] = RISCV_UTYPE (AUIPC, X_T3, RISCV_PCREL_HIGH_PART (got, addr));
++      entry[1] = RISCV_ITYPE (LREG,  X_T3, X_T3, RISCV_PCREL_LOW_PART (got, addr));
++      entry[2] = RISCV_ITYPE (JALR, X_T1, X_T3, 0);
++      entry[3] = RISCV_NOP;
+     }
+-
+-  /* auipc  t3, %hi(.got.plt entry)
+-     l[w|d] t3, %lo(.got.plt entry)(t3)
+-     jalr   t1, t3
+-     nop  */
+-
+-  entry[0] = RISCV_UTYPE (AUIPC, X_T3, RISCV_PCREL_HIGH_PART (got, addr));
+-  entry[1] = RISCV_ITYPE (LREG,  X_T3, X_T3, RISCV_PCREL_LOW_PART (got, addr));
+-  entry[2] = RISCV_ITYPE (JALR, X_T1, X_T3, 0);
+-  entry[3] = RISCV_NOP;
+
+   return true;
+ }

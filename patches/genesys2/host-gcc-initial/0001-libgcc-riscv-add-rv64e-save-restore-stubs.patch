@@ -1,0 +1,120 @@
+From: RV64E SDK <rv64e@local>
+Subject: [PATCH] libgcc: riscv: add RV64E save-restore stubs
+
+RV64E only has s0 and s1 as callee-saved registers (plus ra).
+Provide __riscv_save_0/1/2 and __riscv_restore_0/1/2 that only
+save/restore s0, s1, ra in a 32-byte frame.
+
+The standard RV64 versions use s2-s11 which do not exist in RV64E.
+
+---
+ libgcc/config/riscv/save-restore.S | 89 +++++++++++++++++++++++++++++
+ 1 file changed, 89 insertions(+)
+
+diff --git a/libgcc/config/riscv/save-restore.S b/libgcc/config/riscv/save-restore.S
+index abcdef1..1234567 100644
+--- a/libgcc/config/riscv/save-restore.S
++++ b/libgcc/config/riscv/save-restore.S
+@@ -29,6 +29,93 @@
+
+ #if __riscv_xlen == 64
+
++#ifdef __riscv_64e
++
++/* RV64E: only s0, s1, ra are callee-saved. Provide save_0/1/2 and restore_0/1/2. */
++
++FUNC_BEGIN (__riscv_save_2)
++  .cfi_startproc
++  .cfi_return_column 5
++  addi sp, sp, -32
++  .cfi_def_cfa_offset 32
++  sd s1, 8(sp)
++  .cfi_offset 9, -24
++  sd s0, 16(sp)
++  .cfi_offset 8, -16
++  sd ra, 24(sp)
++  .cfi_offset 1, -8
++  jr t0
++  .cfi_endproc
++FUNC_END (__riscv_save_2)
++
++FUNC_BEGIN (__riscv_save_1)
++  .cfi_startproc
++  .cfi_return_column 5
++  addi sp, sp, -32
++  .cfi_def_cfa_offset 32
++  sd s0, 16(sp)
++  .cfi_offset 8, -16
++  sd ra, 24(sp)
++  .cfi_offset 1, -8
++  jr t0
++  .cfi_endproc
++FUNC_END (__riscv_save_1)
++
++FUNC_BEGIN (__riscv_save_0)
++  .cfi_startproc
++  .cfi_return_column 5
++  addi sp, sp, -32
++  .cfi_def_cfa_offset 32
++  sd ra, 24(sp)
++  .cfi_offset 1, -8
++  jr t0
++  .cfi_endproc
++FUNC_END (__riscv_save_0)
++
++FUNC_BEGIN (__riscv_restore_2)
++  .cfi_startproc
++  .cfi_return_column 5
++  .cfi_def_cfa_offset 32
++  ld s1, 8(sp)
++  .cfi_restore 9
++  ld s0, 16(sp)
++  .cfi_restore 8
++  ld ra, 24(sp)
++  .cfi_restore 1
++  addi sp, sp, 32
++  .cfi_def_cfa_offset 0
++  jr ra
++  .cfi_endproc
++FUNC_END (__riscv_restore_2)
++
++FUNC_BEGIN (__riscv_restore_1)
++  .cfi_startproc
++  .cfi_return_column 5
++  .cfi_def_cfa_offset 32
++  ld s0, 16(sp)
++  .cfi_restore 8
++  ld ra, 24(sp)
++  .cfi_restore 1
++  addi sp, sp, 32
++  .cfi_def_cfa_offset 0
++  jr ra
++  .cfi_endproc
++FUNC_END (__riscv_restore_1)
++
++FUNC_BEGIN (__riscv_restore_0)
++  .cfi_startproc
++  .cfi_return_column 5
++  .cfi_def_cfa_offset 32
++  ld ra, 24(sp)
++  .cfi_restore 1
++  addi sp, sp, 32
++  .cfi_def_cfa_offset 0
++  jr ra
++  .cfi_endproc
++FUNC_END (__riscv_restore_0)
++
++#else /* !__riscv_64e */
++
+ FUNC_BEGIN (__riscv_save_12)
+   .cfi_startproc
+   # __riscv_save_* routine use t0/x5 as return address
+@@ -293,6 +380,8 @@ FUNC_END (__riscv_restore_2)
+ FUNC_END (__riscv_restore_1)
+ FUNC_END (__riscv_restore_0)
+
++#endif /* !__riscv_64e */
++
+ #else
+
+ #ifdef __riscv_32e
