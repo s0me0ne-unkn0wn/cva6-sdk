@@ -1,0 +1,581 @@
+--- a/firmware/fw_base.S
++++ b/firmware/fw_base.S
+@@ -47,6 +47,22 @@
+ 	.globl _start_warm
+ _start:
+ 	/* Find preferred boot HART id */
++#ifdef __riscv_e
++	/* RV64E: s0/s1 save a0/a1, memory saves a2 (s2/a6/a7 don't exist) */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	lla	t0, _rve_tmp
++	REG_S	a2, 0(t0)
++	call	fw_boot_hart
++	add	a5, a0, zero
++	add	a0, s0, zero
++	add	a1, s1, zero
++	lla	t0, _rve_tmp
++	REG_L	a2, 0(t0)
++	li	t0, -1
++	beq	a5, t0, _try_lottery
++	bne	a0, a5, _wait_for_boot_hart
++#else
+ 	MOV_3R	s0, a0, s1, a1, s2, a2
+ 	call	fw_boot_hart
+ 	add	a6, a0, zero
+@@ -55,8 +71,25 @@
+ 	beq	a6, a7, _try_lottery
+ 	/* Jump to relocation wait loop if we are not boot hart */
+ 	bne	a0, a6, _wait_for_boot_hart
++#endif
+ _try_lottery:
+ 	/* Jump to relocation wait loop if we don't get relocation lottery */
++#ifdef __riscv_e
++	lla	t0, _boot_lottery
++	li	t1, BOOT_LOTTERY_ACQUIRED
++#ifdef __riscv_atomic
++	amoswap.w t0, t1, (t0)
++	bnez	t0, _wait_for_boot_hart
++#elif __riscv_zalrsc
++_sc_fail:
++	lr.w	t2, (t0)
++	sc.w	a5, t1, (t0)
++	bnez	a5, _sc_fail
++	bnez	t2, _wait_for_boot_hart
++#else
++#error "need a or zalrsc"
++#endif
++#else /* !__riscv_e */
+ 	lla	a6, _boot_lottery
+ 	li	a7, BOOT_LOTTERY_ACQUIRED
+ #ifdef __riscv_atomic
+@@ -71,8 +104,31 @@
+ #else
+ #error "need a or zalrsc"
+ #endif
++#endif /* __riscv_e */
+ 
+ 	/* relocate the global table content */
++#ifdef __riscv_e
++	/* RV64E: use a5 as temp instead of t3/t5, recompute end each iter */
++	li	t0, FW_TEXT_START
++	lla	t1, _fw_start
++	sub	t2, t1, t0		/* t2 = load offset */
++	lla	t0, __rel_dyn_start
++	lla	t1, __rel_dyn_end
++	beq	t0, t1, _relocate_done
++2:
++	REG_L	a5, REGBYTES(t0)	/* a5 = relocation type */
++	li	t1, R_RISCV_RELATIVE
++	bne	a5, t1, 3f
++	REG_L	t1, 0(t0)		/* t1 = reloc offset */
++	REG_L	a5, (REGBYTES * 2)(t0)	/* a5 = addend */
++	add	a5, a5, t2
++	add	t1, t1, t2
++	REG_S	a5, 0(t1)
++3:
++	addi	t0, t0, (REGBYTES * 3)
++	lla	t1, __rel_dyn_end
++	blt	t0, t1, 2b
++#else
+ 	li	t0, FW_TEXT_START	/* link start */
+ 	lla	t1, _fw_start		/* load start */
+ 	sub	t2, t1, t0		/* load offset */
+@@ -92,6 +148,7 @@
+ 3:
+ 	addi	t0, t0, (REGBYTES * 3)
+ 	blt	t0, t1, 2b
++#endif
+ _relocate_done:
+ 	/* At this point we are running from link address */
+ 
+@@ -100,16 +157,30 @@
+ 	call	_reset_regs
+ 
+ 	/* Zero-out BSS */
++#ifdef __riscv_e
++	lla	t1, _bss_start
++	lla	t2, _bss_end
++_bss_zero:
++	REG_S	zero, (t1)
++	add	t1, t1, __SIZEOF_POINTER__
++	blt	t1, t2, _bss_zero
++#else
+ 	lla	s4, _bss_start
+ 	lla	s5, _bss_end
+ _bss_zero:
+ 	REG_S	zero, (s4)
+ 	add	s4, s4, __SIZEOF_POINTER__
+ 	blt	s4, s5, _bss_zero
++#endif
+ 
+ 	/* Setup temporary trap handler */
++#ifdef __riscv_e
++	lla	t1, _start_hang
++	csrw	CSR_MTVEC, t1
++#else
+ 	lla	s4, _start_hang
+ 	csrw	CSR_MTVEC, s4
++#endif
+ 
+ 	/*
+ 	 * While at this point, trap handling is rudimentary, if a trap happens,
+@@ -120,14 +191,37 @@
+ 	CLEAR_MDT t0
+ 
+ 	/* Setup temporary stack */
++#ifdef __riscv_e
++	lla	t1, _fw_end
++	li	t2, (SBI_SCRATCH_SIZE * 2)
++	add	sp, t1, t2
++#else
+ 	lla	s4, _fw_end
+ 	li	s5, (SBI_SCRATCH_SIZE * 2)
+ 	add	sp, s4, s5
++#endif
+ 
+ 	/* Allow main firmware to save info */
++#ifdef __riscv_e
++	/* RV64E: s0/s1 for a0/a1, stack for a2-a4 */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	addi	sp, sp, -(3 * __SIZEOF_POINTER__)
++	REG_S	a2, (0 * __SIZEOF_POINTER__)(sp)
++	REG_S	a3, (1 * __SIZEOF_POINTER__)(sp)
++	REG_S	a4, (2 * __SIZEOF_POINTER__)(sp)
++	call	fw_save_info
++	add	a0, s0, zero
++	add	a1, s1, zero
++	REG_L	a2, (0 * __SIZEOF_POINTER__)(sp)
++	REG_L	a3, (1 * __SIZEOF_POINTER__)(sp)
++	REG_L	a4, (2 * __SIZEOF_POINTER__)(sp)
++	addi	sp, sp, (3 * __SIZEOF_POINTER__)
++#else
+ 	MOV_5R	s0, a0, s1, a1, s2, a2, s3, a3, s4, a4
+ 	call	fw_save_info
+ 	MOV_5R	a0, s0, a1, s1, a2, s2, a3, s3, a4, s4
++#endif
+ 
+ #ifdef FW_FDT_PATH
+ 	/* Override previous arg1 */
+@@ -139,11 +233,162 @@
+ 	 * Note: The a0 to a4 registers passed to the
+ 	 * firmware are parameters to this function.
+ 	 */
++#ifdef __riscv_e
++	add	s0, a0, zero
++	add	s1, a1, zero
++	addi	sp, sp, -(3 * __SIZEOF_POINTER__)
++	REG_S	a2, (0 * __SIZEOF_POINTER__)(sp)
++	REG_S	a3, (1 * __SIZEOF_POINTER__)(sp)
++	REG_S	a4, (2 * __SIZEOF_POINTER__)(sp)
++	call	fw_platform_init
++	add	t0, a0, zero
++	add	a0, s0, zero
++	REG_L	a2, (0 * __SIZEOF_POINTER__)(sp)
++	REG_L	a3, (1 * __SIZEOF_POINTER__)(sp)
++	REG_L	a4, (2 * __SIZEOF_POINTER__)(sp)
++	addi	sp, sp, (3 * __SIZEOF_POINTER__)
++	add	a1, t0, zero
++#else
+ 	MOV_5R	s0, a0, s1, a1, s2, a2, s3, a3, s4, a4
+ 	call	fw_platform_init
+ 	add	t0, a0, zero
+ 	MOV_5R	a0, s0, a1, s1, a2, s2, a3, s3, a4, s4
+ 	add	a1, t0, zero
++#endif
++
++#ifdef __riscv_e
++	/*
++	 * RV64E: s7-s10/t3 don't exist. Use a stack frame for loop invariants.
++	 * Frame layout (7 words):
++	 *   sp+0*8: hart_count    (was s7)
++	 *   sp+1*8: stack_size    (was s8)
++	 *   sp+2*8: heap_size     (was s9)
++	 *   sp+3*8: heap_offset   (was s10)
++	 *   sp+4*8: fw_end_total  (was t3)
++	 *   sp+5*8: hart_index    (was t1)
++	 *   sp+6*8: a2 save slot  (for MOV_3R replacement)
++	 */
++	lla	a4, platform
++#if __riscv_xlen > 32
++	lwu	a5, SBI_PLATFORM_HART_COUNT_OFFSET(a4)
++	lwu	t0, SBI_PLATFORM_HART_STACK_SIZE_OFFSET(a4)
++	lwu	t1, SBI_PLATFORM_HEAP_SIZE_OFFSET(a4)
++#else
++	lw	a5, SBI_PLATFORM_HART_COUNT_OFFSET(a4)
++	lw	t0, SBI_PLATFORM_HART_STACK_SIZE_OFFSET(a4)
++	lw	t1, SBI_PLATFORM_HEAP_SIZE_OFFSET(a4)
++#endif
++	/* Compute memory layout */
++	lla	tp, _fw_end
++	mul	t2, a5, t0		/* t2 = hart_count * stack_size */
++	add	tp, tp, t2
++	lla	t2, _fw_start
++	sub	t2, tp, t2		/* t2 = heap_offset */
++	add	tp, tp, t1		/* tp = fw_end_total */
++
++	/* Allocate frame and store loop invariants */
++	addi	sp, sp, -(7 * __SIZEOF_POINTER__)
++	REG_S	a5, (0 * __SIZEOF_POINTER__)(sp)
++	REG_S	t0, (1 * __SIZEOF_POINTER__)(sp)
++	REG_S	t1, (2 * __SIZEOF_POINTER__)(sp)
++	REG_S	t2, (3 * __SIZEOF_POINTER__)(sp)
++	REG_S	tp, (4 * __SIZEOF_POINTER__)(sp)
++	li	t0, 0
++	REG_S	t0, (5 * __SIZEOF_POINTER__)(sp)
++
++_scratch_init:
++	/* Compute scratch address for current hart */
++	REG_L	tp, (4 * __SIZEOF_POINTER__)(sp)
++	REG_L	a5, (2 * __SIZEOF_POINTER__)(sp)
++	sub	tp, tp, a5
++	REG_L	a5, (1 * __SIZEOF_POINTER__)(sp)
++	REG_L	t0, (5 * __SIZEOF_POINTER__)(sp)
++	mul	a5, a5, t0
++	sub	tp, tp, a5
++	li	a5, SBI_SCRATCH_SIZE
++	sub	tp, tp, a5
++
++	/* Store fw_start and fw_size */
++	lla	a4, _fw_start
++	REG_L	a5, (4 * __SIZEOF_POINTER__)(sp)
++	sub	a5, a5, a4
++	REG_S	a4, SBI_SCRATCH_FW_START_OFFSET(tp)
++	REG_S	a5, SBI_SCRATCH_FW_SIZE_OFFSET(tp)
++
++	/* Store R/W section offset */
++	lla	a5, _fw_rw_start
++	sub	a5, a5, a4
++	REG_S	a5, SBI_SCRATCH_FW_RW_OFFSET(tp)
++
++	/* Store heap offset and size */
++	REG_L	a5, (3 * __SIZEOF_POINTER__)(sp)
++	REG_S	a5, SBI_SCRATCH_FW_HEAP_OFFSET(tp)
++	REG_L	a5, (2 * __SIZEOF_POINTER__)(sp)
++	REG_S	a5, SBI_SCRATCH_FW_HEAP_SIZE_OFFSET(tp)
++
++	/* Store next arg1 */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	REG_S	a2, (6 * __SIZEOF_POINTER__)(sp)
++	call	fw_next_arg1
++	REG_S	a0, SBI_SCRATCH_NEXT_ARG1_OFFSET(tp)
++	add	a0, s0, zero
++	add	a1, s1, zero
++	REG_L	a2, (6 * __SIZEOF_POINTER__)(sp)
++	/* Store next address */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	REG_S	a2, (6 * __SIZEOF_POINTER__)(sp)
++	call	fw_next_addr
++	REG_S	a0, SBI_SCRATCH_NEXT_ADDR_OFFSET(tp)
++	add	a0, s0, zero
++	add	a1, s1, zero
++	REG_L	a2, (6 * __SIZEOF_POINTER__)(sp)
++	/* Store next mode */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	REG_S	a2, (6 * __SIZEOF_POINTER__)(sp)
++	call	fw_next_mode
++	REG_S	a0, SBI_SCRATCH_NEXT_MODE_OFFSET(tp)
++	add	a0, s0, zero
++	add	a1, s1, zero
++	REG_L	a2, (6 * __SIZEOF_POINTER__)(sp)
++	/* Store warm_boot address */
++	lla	a4, _start_warm
++	REG_S	a4, SBI_SCRATCH_WARMBOOT_ADDR_OFFSET(tp)
++	/* Store platform address */
++	lla	a4, platform
++	REG_S	a4, SBI_SCRATCH_PLATFORM_ADDR_OFFSET(tp)
++	/* Store hartid-to-scratch function address */
++	lla	a4, _hartid_to_scratch
++	REG_S	a4, SBI_SCRATCH_HARTID_TO_SCRATCH_OFFSET(tp)
++	/* Clear trap_context and tmp0 */
++	REG_S	zero, SBI_SCRATCH_TRAP_CONTEXT_OFFSET(tp)
++	REG_S	zero, SBI_SCRATCH_TMP0_OFFSET(tp)
++	/* Store firmware options */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	REG_S	a2, (6 * __SIZEOF_POINTER__)(sp)
++#ifdef FW_OPTIONS
++	li	a0, FW_OPTIONS
++#else
++	call	fw_options
++#endif
++	REG_S	a0, SBI_SCRATCH_OPTIONS_OFFSET(tp)
++	add	a0, s0, zero
++	add	a1, s1, zero
++	REG_L	a2, (6 * __SIZEOF_POINTER__)(sp)
++	/* Store hart index and advance */
++	REG_L	a5, (5 * __SIZEOF_POINTER__)(sp)
++	REG_S	a5, SBI_SCRATCH_HARTINDEX_OFFSET(tp)
++	addi	a5, a5, 1
++	REG_S	a5, (5 * __SIZEOF_POINTER__)(sp)
++	REG_L	t0, (0 * __SIZEOF_POINTER__)(sp)
++	blt	a5, t0, _scratch_init
++	/* Deallocate frame */
++	addi	sp, sp, (7 * __SIZEOF_POINTER__)
++
++#else /* !__riscv_e */
+ 
+ 	/* Preload HART details
+ 	 * s7 -> HART Count
+@@ -252,6 +497,8 @@
+ 	add	t1, t1, t2
+ 	blt	t1, s7, _scratch_init
+ 
++#endif /* __riscv_e */
++
+ 	/*
+ 	 * Relocate Flatened Device Tree (FDT)
+ 	 * source FDT address = previous arg1
+@@ -261,6 +508,41 @@
+ 	 * previous booting stage.
+ 	 */
+ 	beqz	a1, _fdt_reloc_done
++#ifdef __riscv_e
++	/* RV64E: save a0-a2 on stack, use a5 for byte extraction */
++	add	s0, a0, zero
++	add	s1, a1, zero
++	addi	sp, sp, -__SIZEOF_POINTER__
++	REG_S	a2, 0(sp)
++	call	fw_next_arg1
++	add	t1, a0, zero
++	add	a0, s0, zero
++	add	a1, s1, zero
++	REG_L	a2, 0(sp)
++	addi	sp, sp, __SIZEOF_POINTER__
++	beqz	t1, _fdt_reloc_done
++	beq	t1, a1, _fdt_reloc_done
++	add	t0, a1, zero
++	/* Big-endian u32 totalsize at FDT offset 4, one byte at a time */
++	lbu	t2, 4(t0)
++	slli	t2, t2, 8
++	lbu	a5, 5(t0)
++	or	t2, t2, a5
++	slli	t2, t2, 8
++	lbu	a5, 6(t0)
++	or	t2, t2, a5
++	slli	t2, t2, 8
++	lbu	a5, 7(t0)
++	or	t2, t2, a5
++	add	t2, t1, t2
++	ble	t2, t1, _fdt_reloc_done
++_fdt_reloc_again:
++	REG_L	a5, 0(t0)
++	REG_S	a5, 0(t1)
++	add	t0, t0, __SIZEOF_POINTER__
++	add	t1, t1, __SIZEOF_POINTER__
++	blt	t1, t2, _fdt_reloc_again
++#else
+ 	/* Mask values in a4 */
+ 	li	a4, 0xff
+ 	/* t1 = destination FDT start address */
+@@ -293,6 +575,7 @@
+ 	add	t0, t0, __SIZEOF_POINTER__
+ 	add	t1, t1, __SIZEOF_POINTER__
+ 	blt	t1, t2, _fdt_reloc_again
++#endif
+ _fdt_reloc_done:
+ 
+ 	/* mark boot hart done */
+@@ -321,6 +604,40 @@
+ 	/* Disable all interrupts */
+ 	csrw	CSR_MIE, zero
+ 
++#ifdef __riscv_e
++	/* RV64E: s0=hart_count, s1=stack_size, a2=hartid, a3=idx2id */
++	lla	a4, platform
++#if __riscv_xlen > 32
++	lwu	s0, SBI_PLATFORM_HART_COUNT_OFFSET(a4)
++	lwu	s1, SBI_PLATFORM_HART_STACK_SIZE_OFFSET(a4)
++#else
++	lw	s0, SBI_PLATFORM_HART_COUNT_OFFSET(a4)
++	lw	s1, SBI_PLATFORM_HART_STACK_SIZE_OFFSET(a4)
++#endif
++	REG_L	a3, SBI_PLATFORM_HART_INDEX2ID_OFFSET(a4)
++	csrr	a2, CSR_MHARTID
++	beqz	a3, 3f
++	li	a4, 0
++1:
++#if __riscv_xlen > 32
++	lwu	a5, (a3)
++#else
++	lw	a5, (a3)
++#endif
++	beq	a5, a2, 2f
++	add	a3, a3, 4
++	add	a4, a4, 1
++	blt	a4, s0, 1b
++2:	add	a2, a4, zero
++3:	bge	a2, s0, _start_hang
++	lla	tp, _fw_end
++	mul	a5, s0, s1
++	add	tp, tp, a5
++	mul	a5, s1, a2
++	sub	tp, tp, a5
++	li	a5, SBI_SCRATCH_SIZE
++	sub	tp, tp, a5
++#else
+ 	/* Find HART count and HART stack size */
+ 	lla	a4, platform
+ #if __riscv_xlen > 32
+@@ -359,6 +676,7 @@
+ 	sub	tp, tp, a5
+ 	li	a5, SBI_SCRATCH_SIZE
+ 	sub	tp, tp, a5
++#endif
+ 
+ 	/* update the mscratch */
+ 	csrw	CSR_MSCRATCH, tp
+@@ -392,6 +710,10 @@
+ 	RISCV_PTR	0
+ _boot_status:
+ 	RISCV_PTR	0
++#ifdef __riscv_e
++_rve_tmp:
++	RISCV_PTR	0
++#endif
+ 
+ 	.section .entry, "ax", %progbits
+ 	.align 3
+@@ -534,6 +856,25 @@
+ 	REG_S	a3, SBI_TRAP_REGS_OFFSET(a3)(sp)
+ 	REG_S	a4, SBI_TRAP_REGS_OFFSET(a4)(sp)
+ 	REG_S	a5, SBI_TRAP_REGS_OFFSET(a5)(sp)
++#ifdef __riscv_e
++	/* RV64E: x16-x31 don't exist, zero their slots */
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(a6)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(a7)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s2)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s3)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s4)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s5)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s6)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s7)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s8)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s9)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s10)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(s11)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(t3)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(t4)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(t5)(sp)
++	REG_S	zero, SBI_TRAP_REGS_OFFSET(t6)(sp)
++#else
+ 	REG_S	a6, SBI_TRAP_REGS_OFFSET(a6)(sp)
+ 	REG_S	a7, SBI_TRAP_REGS_OFFSET(a7)(sp)
+ 	REG_S	s2, SBI_TRAP_REGS_OFFSET(s2)(sp)
+@@ -550,6 +891,7 @@
+ 	REG_S	t4, SBI_TRAP_REGS_OFFSET(t4)(sp)
+ 	REG_S	t5, SBI_TRAP_REGS_OFFSET(t5)(sp)
+ 	REG_S	t6, SBI_TRAP_REGS_OFFSET(t6)(sp)
++#endif
+ .endm
+ 
+ .macro	TRAP_SAVE_INFO have_mstatush have_h_extension
+@@ -602,6 +944,7 @@
+ 	REG_L	a3, SBI_TRAP_REGS_OFFSET(a3)(a0)
+ 	REG_L	a4, SBI_TRAP_REGS_OFFSET(a4)(a0)
+ 	REG_L	a5, SBI_TRAP_REGS_OFFSET(a5)(a0)
++#ifndef __riscv_e
+ 	REG_L	a6, SBI_TRAP_REGS_OFFSET(a6)(a0)
+ 	REG_L	a7, SBI_TRAP_REGS_OFFSET(a7)(a0)
+ 	REG_L	s2, SBI_TRAP_REGS_OFFSET(s2)(a0)
+@@ -618,6 +961,7 @@
+ 	REG_L	t4, SBI_TRAP_REGS_OFFSET(t4)(a0)
+ 	REG_L	t5, SBI_TRAP_REGS_OFFSET(t5)(a0)
+ 	REG_L	t6, SBI_TRAP_REGS_OFFSET(t6)(a0)
++#endif
+ .endm
+ 
+ .macro	TRAP_RESTORE_MEPC_MSTATUS have_mstatush
+@@ -716,6 +1060,7 @@
+ 	li s0, 0
+ 	li s1, 0
+ 	li a5, 0
++#ifndef __riscv_e
+ 	li a6, 0
+ 	li a7, 0
+ 	li s2, 0
+@@ -732,6 +1077,7 @@
+ 	li t4, 0
+ 	li t5, 0
+ 	li t6, 0
++#endif
+ 	csrw CSR_MSCRATCH, 0
+ 
+ 	ret
+--- a/lib/sbi/sbi_ecall.c
++++ b/lib/sbi/sbi_ecall.c
+@@ -122,8 +122,14 @@
+ 	int ret = 0;
+ 	struct sbi_trap_regs *regs = &tcntx->regs;
+ 	struct sbi_ecall_extension *ext;
++#ifdef __riscv_e
++	/* RV64E: EXT in t0, FID in t1 (a7/a6 don't exist) */
++	unsigned long extension_id = regs->t0;
++	unsigned long func_id = regs->t1;
++#else
+ 	unsigned long extension_id = regs->a7;
+ 	unsigned long func_id = regs->a6;
++#endif
+ 	struct sbi_ecall_return out = {0};
+ 	bool is_0_1_spec = 0;
+ 
+--- a/lib/sbi/sbi_trap.c
++++ b/lib/sbi/sbi_trap.c
+@@ -53,6 +53,11 @@
+ 	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+ 		   hartid, depth, "a4", regs->a4, "a5", regs->a5);
+ 	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
++		   hartid, depth, "t0", regs->t0, "t1", regs->t1);
++	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX "\n", prefix,
++		   hartid, depth, "t2", regs->t2);
++#ifndef __riscv_e
++	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+ 		   hartid, depth, "a6", regs->a6, "a7", regs->a7);
+ 	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+ 		   hartid, depth, "s2", regs->s2, "s3", regs->s3);
+@@ -65,13 +70,10 @@
+ 	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+ 		   hartid, depth, "s10", regs->s10, "s11", regs->s11);
+ 	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+-		   hartid, depth, "t0", regs->t0, "t1", regs->t1);
+-	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+-		   hartid, depth, "t2", regs->t2, "t3", regs->t3);
++		   hartid, depth, "t3", regs->t3, "t4", regs->t4);
+ 	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX " %s=0x%" PRILX "\n", prefix,
+-		   hartid, depth, "t4", regs->t4, "t5", regs->t5);
+-	sbi_printf("%s: hart%d: trap%d: %s=0x%" PRILX "\n", prefix,
+-		   hartid, depth, "t6", regs->t6);
++		   hartid, depth, "t5", regs->t5, "t6", regs->t6);
++#endif
+ }
+ 
+ static void __noreturn sbi_trap_error(const char *msg, int rc,
+--- a/firmware/payloads/test_main.c
++++ b/firmware/payloads/test_main.c
+@@ -28,12 +28,22 @@
+ 	register unsigned long a3 asm ("a3") = (unsigned long)(arg3);
+ 	register unsigned long a4 asm ("a4") = (unsigned long)(arg4);
+ 	register unsigned long a5 asm ("a5") = (unsigned long)(arg5);
++#ifdef __riscv_e
++	register unsigned long t0r asm ("t0") = (unsigned long)(ext);
++	register unsigned long t1r asm ("t1") = (unsigned long)(fid);
++	asm volatile ("ecall"
++		      : "+r" (a0), "+r" (a1)
++		      : "r" (a2), "r" (a3), "r" (a4), "r" (a5),
++			"r" (t0r), "r" (t1r)
++		      : "memory");
++#else
+ 	register unsigned long a6 asm ("a6") = (unsigned long)(fid);
+ 	register unsigned long a7 asm ("a7") = (unsigned long)(ext);
+ 	asm volatile ("ecall"
+ 		      : "+r" (a0), "+r" (a1)
+ 		      : "r" (a2), "r" (a3), "r" (a4), "r" (a5), "r" (a6), "r" (a7)
+ 		      : "memory");
++#endif
+ 	ret.error = a0;
+ 	ret.value = a1;
+ 
