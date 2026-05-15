@@ -1,0 +1,404 @@
+# Phase 5 Stage 4 — OpenSBI 1.7 PVM-target patches for cva6-pvm hardware.
+#
+# Apply order: this patch goes AFTER opensbi-1.7-rv64e.patch (it touches
+# fw_base.S which is also modified by the rv64e patch).  Build cmd:
+#
+#   cd opensbi-1.7
+#   patch -p1 < opensbi-1.7-rv64e.patch     # x16-x31 register avoidance
+#   patch -p1 < opensbi-1.7-pvm.patch       # this patch
+#   make CROSS_COMPILE=riscv64-buildroot-linux-gnu- PLATFORM=generic \
+#        PLATFORM_RISCV_XLEN=64 PLATFORM_RISCV_ABI=lp64e \
+#        PLATFORM_RISCV_ISA=rv64emac_zicsr_zifencei_zbb_xtheadcondmov
+#
+# Then:
+#   polkatool link -i jam_v1_privileged --strip \
+#       build/platform/generic/firmware/fw_payload.elf -o fw_payload.polkavm
+#   polkatool emit-image fw_payload.polkavm -o fw_payload.bin
+#
+# Components changed:
+#
+#   firmware/fw_base.S          — alias gp→s0, tp→s1 via cpp #defines
+#                                  (PVM ABI lacks gp/tp registers)
+#   firmware/fw_payload.S       — add .polkavm_exports metadata pointing
+#                                  to _start (polkatool reachability anchor)
+#   lib/sbi/sbi_hfence.S        — stub HFENCE/HINVAL .insn blobs to nop
+#                                  (cva6-pvm has no H-extension)
+#   Makefile                    — disable PIE (-fno-pie, -no-pie),
+#                                  disable link-time relaxation (--no-relax),
+#                                  preserve relocations (--emit-relocs),
+#                                  comment out PIE requirement check
+#   platform/generic/configs/defconfig
+#                               — minimal defconfig (disable PMU/SSE/CPPC/
+#                                  FWFT/SUSP/DBTR/MPXY ecalls; only Base +
+#                                  Time + RFENCE + IPI + HSM + SRST + DBCN +
+#                                  Legacy + Vendor remain enabled).
+#
+diff -urN '--exclude=build' '--exclude=*.o' '--exclude=*.dep' '--exclude=*.elf' '--exclude=*.bin' '--exclude=*.a' opensbi-1.7/firmware/fw_base.S /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/firmware/fw_base.S
+--- a/firmware/fw_base.S	2026-05-15 10:20:39.051990365 +0200
++++ b/firmware/fw_base.S	2026-05-14 21:34:05.078712688 +0200
+@@ -14,6 +14,16 @@
+ #include <sbi/sbi_scratch.h>
+ #include <sbi/sbi_trap.h>
+ 
++/* Phase 5 Stage 4: PVM (cva6-pvm hardware) ABI has only 13 registers
++ * (RA, SP, T0-T2, S0-S1, A0-A5).  There is no GP or TP, so alias them to
++ * S0 and S1 respectively for the duration of this .S file.  Save/restore
++ * lines in the trap handler that touch the gp/tp register names also have
++ * their `SBI_TRAP_REGS_OFFSET(gp|tp)` argument rewritten by cpp, so they
++ * redundantly store s0/s1 to the s0/s1 struct fields — wasteful but safe.
++ * C code is unaffected (no .c files include this file). */
++#define gp s0
++#define tp s1
++
+ #define BOOT_LOTTERY_ACQUIRED		1
+ #define BOOT_STATUS_BOOT_HART_DONE	1
+ 
+@@ -41,6 +51,17 @@
+ #endif
+ .endm
+ 
++/* Debug: write single char to NS16550 UART at 0x10000000 (reg-shift=2) */
++/* Clobbers t0 and t1. Only use where these are free. */
++.macro	DBG ch
++	li	t0, 0x10000000
++98:	lw	t1, 0x14(t0)
++	andi	t1, t1, 0x20
++	beqz	t1, 98b
++	li	t1, \ch
++	sw	t1, 0(t0)
++.endm
++
+ 	.section .entry, "ax", %progbits
+ 	.align 3
+ 	.globl _start
+@@ -48,7 +69,7 @@
+ _start:
+ 	/* Find preferred boot HART id */
+ #ifdef __riscv_e
+-	/* RV64E: s0/s1 save a0/a1, memory saves a2 (s2/a6/a7 don't exist) */
++/* RV64E: s0/s1 save a0/a1, memory saves a2 (s2/a6/a7 don't exist) */
+ 	add	s0, a0, zero
+ 	add	s1, a1, zero
+ 	lla	t0, _rve_tmp
+@@ -108,7 +129,7 @@
+ 
+ 	/* relocate the global table content */
+ #ifdef __riscv_e
+-	/* RV64E: use a5 as temp instead of t3/t5, recompute end each iter */
++/* RV64E: use a5 as temp instead of t3/t5, recompute end each iter */
+ 	li	t0, FW_TEXT_START
+ 	lla	t1, _fw_start
+ 	sub	t2, t1, t0		/* t2 = load offset */
+@@ -152,7 +173,7 @@
+ _relocate_done:
+ 	/* At this point we are running from link address */
+ 
+-	/* Reset all registers except ra, a0, a1, a2, a3 and a4 for boot HART */
++/* Reset all registers except ra, a0, a1, a2, a3 and a4 for boot HART */
+ 	li	ra, 0
+ 	call	_reset_regs
+ 
+@@ -203,7 +224,7 @@
+ 
+ 	/* Allow main firmware to save info */
+ #ifdef __riscv_e
+-	/* RV64E: s0/s1 for a0/a1, stack for a2-a4 */
++/* RV64E: s0/s1 for a0/a1, stack for a2-a4 */
+ 	add	s0, a0, zero
+ 	add	s1, a1, zero
+ 	addi	sp, sp, -(3 * __SIZEOF_POINTER__)
+@@ -234,14 +255,14 @@
+ 	 * firmware are parameters to this function.
+ 	 */
+ #ifdef __riscv_e
+-	add	s0, a0, zero
++add	s0, a0, zero
+ 	add	s1, a1, zero
+ 	addi	sp, sp, -(3 * __SIZEOF_POINTER__)
+ 	REG_S	a2, (0 * __SIZEOF_POINTER__)(sp)
+ 	REG_S	a3, (1 * __SIZEOF_POINTER__)(sp)
+ 	REG_S	a4, (2 * __SIZEOF_POINTER__)(sp)
+ 	call	fw_platform_init
+-	add	t0, a0, zero
++add	t0, a0, zero
+ 	add	a0, s0, zero
+ 	REG_L	a2, (0 * __SIZEOF_POINTER__)(sp)
+ 	REG_L	a3, (1 * __SIZEOF_POINTER__)(sp)
+@@ -268,7 +289,7 @@
+ 	 *   sp+5*8: hart_index    (was t1)
+ 	 *   sp+6*8: a2 save slot  (for MOV_3R replacement)
+ 	 */
+-	lla	a4, platform
++lla	a4, platform
+ #if __riscv_xlen > 32
+ 	lwu	a5, SBI_PLATFORM_HART_COUNT_OFFSET(a4)
+ 	lwu	t0, SBI_PLATFORM_HART_STACK_SIZE_OFFSET(a4)
+@@ -601,7 +622,7 @@
+ 	li	ra, 0
+ 	call	_reset_regs
+ 
+-	/* Disable all interrupts */
++/* Disable all interrupts */
+ 	csrw	CSR_MIE, zero
+ 
+ #ifdef __riscv_e
+diff -urN '--exclude=build' '--exclude=*.o' '--exclude=*.dep' '--exclude=*.elf' '--exclude=*.bin' '--exclude=*.a' opensbi-1.7/firmware/fw_payload.S /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/firmware/fw_payload.S
+--- a/firmware/fw_payload.S	2025-06-30 05:07:30.000000000 +0200
++++ b/firmware/fw_payload.S	2026-05-15 00:34:48.499411379 +0200
+@@ -9,6 +9,28 @@
+ 
+ #include "fw_base.S"
+ 
++/* Phase 5 Stage 4: PVM export metadata so polkatool-linker keeps `_start`
++ * reachable.  Without this section polkavm-linker strips everything as
++ * unreachable code and emits an empty blob. */
++	.pushsection .metadata, "", %progbits
++_pvm_entry_name:
++	.asciz	"_start"
++_pvm_entry_name_end:
++_pvm_entry_metadata:
++	.byte	1					/* version */
++	.word	0					/* flags */
++	.word	_pvm_entry_name_end - _pvm_entry_name - 1
++	.quad	_pvm_entry_name
++	.byte	0					/* input regs */
++	.byte	0					/* output regs */
++	.popsection
++
++	.pushsection .polkavm_exports, "R", %note
++	.byte	1					/* entry count */
++	.quad	_pvm_entry_metadata
++	.quad	_start
++	.popsection
++
+ 	.section .entry, "ax", %progbits
+ 	.align 3
+ 	.global fw_boot_hart
+diff -urN '--exclude=build' '--exclude=*.o' '--exclude=*.dep' '--exclude=*.elf' '--exclude=*.bin' '--exclude=*.a' opensbi-1.7/lib/sbi/sbi_hfence.S /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/lib/sbi/sbi_hfence.S
+--- a/lib/sbi/sbi_hfence.S	2025-06-30 05:07:30.000000000 +0200
++++ b/lib/sbi/sbi_hfence.S	2026-05-14 21:36:03.057013742 +0200
+@@ -32,7 +32,7 @@
+ 	 * HFENCE.GVMA a0, a1
+ 	 * 0110001 01011 01010 000 00000 1110011
+ 	 */
+-	.word 0x62b50073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	.align 3
+@@ -44,7 +44,7 @@
+ 	 * HFENCE.GVMA zero, a0
+ 	 * 0110001 01010 00000 000 00000 1110011
+ 	 */
+-	.word 0x62a00073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	.align 3
+@@ -56,7 +56,7 @@
+ 	 * HFENCE.GVMA a0
+ 	 * 0110001 00000 01010 000 00000 1110011
+ 	 */
+-	.word 0x62050073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	.align 3
+@@ -68,7 +68,7 @@
+ 	 * HFENCE.GVMA
+ 	 * 0110001 00000 00000 000 00000 1110011
+ 	 */
+-	.word 0x62000073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	/*
+@@ -95,7 +95,7 @@
+ 	 * HFENCE.VVMA a0, a1
+ 	 * 0010001 01011 01010 000 00000 1110011
+ 	 */
+-	.word 0x22b50073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	.align 3
+@@ -107,7 +107,7 @@
+ 	 * HFENCE.VVMA zero, a0
+ 	 * 0010001 01010 00000 000 00000 1110011
+ 	 */
+-	.word 0x22a00073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	.align 3
+@@ -119,7 +119,7 @@
+ 	 * HFENCE.VVMA zero, a0
+ 	 * 0010001 00000 01010 000 00000 1110011
+ 	 */
+-	.word 0x22050073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+ 
+ 	.align 3
+@@ -131,5 +131,5 @@
+ 	 * HFENCE.VVMA
+ 	 * 0010001 00000 00000 000 00000 1110011
+ 	 */
+-	.word 0x22000073
++	nop  /* Phase 5 Stage 4: PVM has no H-ext; stub */
+ 	ret
+diff -urN '--exclude=build' '--exclude=*.o' '--exclude=*.dep' '--exclude=*.elf' '--exclude=*.bin' '--exclude=*.a' opensbi-1.7/Makefile /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/Makefile
+--- a/Makefile	2025-06-30 05:07:30.000000000 +0200
++++ b/Makefile	2026-05-14 23:36:41.993251629 +0200
+@@ -203,9 +203,13 @@
+ # Check whether the assembler and the compiler support the Vector extension
+ CC_SUPPORT_VECTOR := $(shell $(CC) $(CLANG_TARGET) $(RELAX_FLAG) -nostdlib -march=rv$(OPENSBI_CC_XLEN)gv -dM -E -x c /dev/null 2>&1 | grep -q riscv.*vector && echo y || echo n)
+ 
+-ifneq ($(OPENSBI_LD_PIE),y)
+-$(error Your linker does not support creating PIEs, opensbi requires this.)
+-endif
++# Phase 5 Stage 4: cva6-pvm load base is fixed at PC=0 so PIE relocations are
++# unnecessary; building non-PIE eliminates a class of polkatool issues
++# (R_RISCV_RELATIVE in .rela.dyn, .got indirection, .gnu.hash references, ...).
++# The original PIE-requires check is disabled.
++#ifneq ($(OPENSBI_LD_PIE),y)
++#$(error Your linker does not support creating PIEs, opensbi requires this.)
++#endif
+ 
+ # Build Info:
+ # OPENSBI_BUILD_TIME_STAMP -- the compilation time stamp
+@@ -390,7 +394,8 @@
+ CFLAGS		+=	$(RELAX_FLAG)
+ CFLAGS		+=	$(GENFLAGS)
+ CFLAGS		+=	$(platform-cflags-y)
+-CFLAGS		+=	-fPIE -pie
++# Phase 5 Stage 4: disable PIE — see comment above the OPENSBI_LD_PIE check.
++CFLAGS		+=	-fno-pie
+ CFLAGS		+=	$(firmware-cflags-y)
+ 
+ CPPFLAGS	+=	$(GENFLAGS)
+@@ -399,7 +404,7 @@
+ 
+ ASFLAGS		=	-g -Wall -nostdlib
+ ASFLAGS		+=	-fno-omit-frame-pointer -fno-optimize-sibling-calls
+-ASFLAGS		+=	-fPIE
++ASFLAGS		+=	-fno-pie
+ ASFLAGS		+=	$(REPRODUCIBLE_FLAGS)
+ # Optionally supported flags
+ ifeq ($(CC_SUPPORT_SAVE_RESTORE),y)
+@@ -428,7 +433,7 @@
+ ELFFLAGS	+=	-Wl,--exclude-libs,ALL
+ endif
+ ELFFLAGS	+=	-Wl,--build-id=none
+-ELFFLAGS	+=	-Wl,--no-dynamic-linker -Wl,-pie
++ELFFLAGS	+=	-Wl,--no-dynamic-linker -Wl,-no-pie -Wl,--emit-relocs -Wl,--no-relax
+ ELFFLAGS	+=	$(platform-ldflags-y)
+ ELFFLAGS	+=	$(firmware-ldflags-y)
+ 
+diff -urN '--exclude=build' '--exclude=*.o' '--exclude=*.dep' '--exclude=*.elf' '--exclude=*.bin' '--exclude=*.a' opensbi-1.7/platform/generic/configs/defconfig /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/platform/generic/configs/defconfig
+--- a/platform/generic/configs/defconfig	2025-06-30 05:07:30.000000000 +0200
++++ b/platform/generic/configs/defconfig	2026-05-14 23:16:24.932297211 +0200
+@@ -1,60 +1,47 @@
+-CONFIG_PLATFORM_ALLWINNER_D1=y
+-CONFIG_PLATFORM_ANDES_AE350=y
+-CONFIG_PLATFORM_RENESAS_RZFIVE=y
+-CONFIG_PLATFORM_SIFIVE_FU540=y
+-CONFIG_PLATFORM_SIFIVE_FU740=y
+-CONFIG_PLATFORM_SOPHGO_SG2042=y
+-CONFIG_PLATFORM_STARFIVE_JH7110=y
+-CONFIG_PLATFORM_THEAD=y
+-CONFIG_PLATFORM_MIPS_P8700=y
+-CONFIG_FDT_CPPC=y
+-CONFIG_FDT_CPPC_RPMI=y
+-CONFIG_FDT_GPIO=y
+-CONFIG_FDT_GPIO_DESIGNWARE=y
+-CONFIG_FDT_GPIO_SIFIVE=y
+-CONFIG_FDT_GPIO_STARFIVE=y
+-CONFIG_FDT_HSM=y
+-CONFIG_FDT_HSM_RPMI=y
+-CONFIG_FDT_I2C=y
+-CONFIG_FDT_I2C_SIFIVE=y
+-CONFIG_FDT_I2C_DW=y
+-CONFIG_FDT_IPI=y
+-CONFIG_FDT_IPI_MSWI=y
+-CONFIG_FDT_IPI_PLICSW=y
+-CONFIG_FDT_IRQCHIP=y
+-CONFIG_FDT_IRQCHIP_APLIC=y
+-CONFIG_FDT_IRQCHIP_IMSIC=y
+-CONFIG_FDT_IRQCHIP_PLIC=y
+-CONFIG_FDT_MAILBOX=y
+-CONFIG_RPMI_MAILBOX=y
+-CONFIG_FDT_MAILBOX_RPMI_SHMEM=y
+-CONFIG_FDT_REGMAP=y
+-CONFIG_FDT_REGMAP_SYSCON=y
+-CONFIG_FDT_RESET=y
+-CONFIG_FDT_RESET_ATCWDT200=y
+-CONFIG_FDT_RESET_GPIO=y
+-CONFIG_FDT_RESET_HTIF=y
+-CONFIG_FDT_RESET_RPMI=y
+-CONFIG_FDT_RESET_SUNXI_WDT=y
+-CONFIG_FDT_RESET_SG2042_HWMON_MCU=y
+-CONFIG_FDT_RESET_SYSCON=y
++# Phase 5 Stage 4 — minimal OpenSBI defconfig for cva6-pvm.
++#
++# Strategy: disable as much as possible without removing code.  Each `is not
++# set` line silences a single feature in fw_payload.elf, reducing the surface
++# of compiler-generated unreachables and exotic instructions that polkatool
++# would otherwise reject.  When a feature is needed later, just flip the line
++# back to `=y` and rebuild.
++
++# --- Keep: vendor platform headers stay compiled (very small) ---
++# (no PLATFORM_* selections — generic only)
++
++# --- SBI ECALL extensions: keep what Linux needs, disable the rest ---
++CONFIG_SBI_ECALL_TIME=y
++CONFIG_SBI_ECALL_RFENCE=y
++CONFIG_SBI_ECALL_IPI=y
++CONFIG_SBI_ECALL_HSM=y
++CONFIG_SBI_ECALL_SRST=y
++CONFIG_SBI_ECALL_DBCN=y
++CONFIG_SBI_ECALL_LEGACY=y
++CONFIG_SBI_ECALL_VENDOR=y
++# CONFIG_SBI_ECALL_SUSP is not set
++# CONFIG_SBI_ECALL_PMU is not set
++# CONFIG_SBI_ECALL_CPPC is not set
++# CONFIG_SBI_ECALL_FWFT is not set
++# CONFIG_SBI_ECALL_DBTR is not set
++# CONFIG_SBI_ECALL_SSE is not set
++# CONFIG_SBI_ECALL_MPXY is not set
++
++# --- FDT essentials ---
++CONFIG_FDT=y
++CONFIG_FDT_DOMAIN=y
+ CONFIG_FDT_SERIAL=y
+-CONFIG_FDT_SERIAL_CADENCE=y
+-CONFIG_FDT_SERIAL_GAISLER=y
+-CONFIG_FDT_SERIAL_HTIF=y
+-CONFIG_FDT_SERIAL_RENESAS_SCIF=y
+-CONFIG_FDT_SERIAL_SHAKTI=y
+-CONFIG_FDT_SERIAL_SIFIVE=y
+-CONFIG_FDT_SERIAL_LITEX=y
+ CONFIG_FDT_SERIAL_UART8250=y
+-CONFIG_FDT_SERIAL_XILINX_UARTLITE=y
+-CONFIG_SERIAL_SEMIHOSTING=y
+-CONFIG_FDT_SUSPEND=y
+-CONFIG_FDT_SUSPEND_RPMI=y
+ CONFIG_FDT_TIMER=y
+ CONFIG_FDT_TIMER_MTIMER=y
+-CONFIG_FDT_TIMER_PLMT=y
+-CONFIG_FDT_MPXY=y
+-CONFIG_FDT_MPXY_RPMI_MBOX=y
+-CONFIG_FDT_MPXY_RPMI_CLOCK=y
+-CONFIG_FDT_MPXY_RPMI_SYSMSI=y
++CONFIG_FDT_IRQCHIP=y
++CONFIG_FDT_IRQCHIP_PLIC=y
++CONFIG_FDT_IPI=y
++CONFIG_FDT_IPI_MSWI=y
++CONFIG_FDT_RESET=y
++CONFIG_FDT_RESET_SYSCON=y
++CONFIG_FDT_REGMAP=y
++CONFIG_FDT_REGMAP_SYSCON=y
++
++# --- Drivers we may need ---
++CONFIG_TIMER_MTIMER=y
++CONFIG_SERIAL_UART8250=y
