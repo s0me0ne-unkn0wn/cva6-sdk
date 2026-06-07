@@ -806,7 +806,7 @@ diff -ruN '--exclude=build' '--exclude=*.o' '--exclude=*.a' '--exclude=*.d' '--e
  	return 0;
 diff -ruN '--exclude=build' '--exclude=*.o' '--exclude=*.a' '--exclude=*.d' '--exclude=*.cmd' '--exclude=*.bin' '--exclude=*.elf' '--exclude=*.polkavm' '--exclude=*.img' '--exclude=*.dtb' '--exclude=*.bak*' '--exclude=.stamp*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=.git' ./lib/sbi/sbi_hart.c /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/lib/sbi/sbi_hart.c
 --- a/lib/sbi/sbi_hart.c	2025-06-30 05:07:30.000000000 +0200
-+++ b/lib/sbi/sbi_hart.c	2026-06-05 01:23:54.781050578 +0200
++++ b/lib/sbi/sbi_hart.c	2026-06-07 00:55:30.780343744 +0200
 @@ -17,6 +17,7 @@
  #include <sbi/sbi_csr_detect.h>
  #include <sbi/sbi_error.h>
@@ -856,6 +856,113 @@ diff -ruN '--exclude=build' '--exclude=*.o' '--exclude=*.a' '--exclude=*.d' '--e
  
  	return sbi_hart_reinit(scratch);
  }
+@@ -1078,6 +1099,36 @@
+ 	__builtin_unreachable();
+ }
+ 
++/* Stage 1 HW handoff target: an in-image PVM S-mode CODE function. The default FW_PAYLOAD
++ * (embedded RISC-V test.bin) is DATA, not PVM, so it cannot be a JT target; a code function's
++ * &-address IS a polkatool jump-table target, so the JT-mapped eret (CSR_PVM_CFG2[36]) can reach
++ * it. Prints 'SMOK' via host-call (ecalli, NOT a bare `ecall` which polkatool rejects), then wfi. */
++void __attribute__((noreturn, used, noinline))
++pvm_smode_test(unsigned long a0, unsigned long a1)
++{
++	(void)a0; (void)a1;
++	/* S-mode: write 'SMOK' DIRECTLY to the ns16550 (THR@0x10000000, reg_shift=2 -> LSR@0x14, bit5 =
++	 * THR-empty). pvm_putc (ecalli) would NOT host-exit from S-mode (a guest ecalli@S stays in PVM ->
++	 * guest mtvec), so use MMIO -- a pass-through store outside the [0x10000,0x100000) aperture. */
++	volatile unsigned char *uart = (volatile unsigned char *)0x10000000UL;
++	while (!(uart[0x14] & 0x20)) { }
++	uart[0] = 'S';
++	while (!(uart[0x14] & 0x20)) { }
++	uart[0] = 'M';
++	while (!(uart[0x14] & 0x20)) { }
++	uart[0] = 'O';
++	while (!(uart[0x14] & 0x20)) { }
++	uart[0] = 'K';
++	while (1)
++		__asm__ __volatile__("wfi" ::: "memory");
++	__builtin_unreachable();
++}
++
++/* A real function POINTER to the handoff target. polkatool encodes a fn-ptr's stored value as a
++ * jump-table target (so an indirect call works); a bare `&pvm_smode_test`/lla stays a RAW address
++ * -> the JT-mapped eret looks up the wrong index. Reading this pointer yields the encoded value. */
++void (*volatile pvm_smode_entry)(unsigned long, unsigned long) = pvm_smode_test;
++
+ void __attribute__((noreturn))
+ sbi_hart_switch_mode(unsigned long arg0, unsigned long arg1,
+ 		     unsigned long next_addr, unsigned long next_mode,
+@@ -1089,6 +1140,26 @@
+ 	unsigned long val;
+ #endif
+ 
++	pvm_putc('f');	/* PVM probe: sbi_hart_switch_mode entered */
++	/* Stage 1 HW test: hand off to an in-image PVM S-mode CODE target via the JT-mapped eret
++	 * (CSR_PVM_CFG2[36] is set by the launcher). next_addr = &pvm_smode_test, which polkatool
++	 * encodes as a jump-table target; the mret then maps it through the JT to its PVM-pc. */
++	if (next_mode == PRV_S)
++		next_addr = (unsigned long)pvm_smode_entry;   /* polkatool-encoded JT target (0x8a0 = idx 1103) */
++	/* DIAGNOSTIC (capture-first; pvm_putc corrupts regs): is CSR_PVM_CFG2[36] (eret-via-jt) set AT
++	 * THE HANDOFF, and is next_addr the polkatool JT-encoded value or a raw address?
++	 * Emits {J|nnn} (J=bit36 set, j=clear; nnn = next_addr[11:0]). */
++	{
++		volatile unsigned long na = next_addr, c2;
++		{ unsigned long t; __asm__ volatile("csrr %0, 0xbc2" : "=r"(t)); c2 = t; }
++		pvm_putc('{');
++		pvm_putc(((c2 >> 36) & 1UL) ? 'J' : 'j');
++		pvm_putc('|');
++		pvm_putc(((na >> 8) & 0xf) < 10 ? '0' + ((na >> 8) & 0xf) : 'a' + ((na >> 8) & 0xf) - 10);
++		pvm_putc(((na >> 4) & 0xf) < 10 ? '0' + ((na >> 4) & 0xf) : 'a' + ((na >> 4) & 0xf) - 10);
++		pvm_putc(((na >> 0) & 0xf) < 10 ? '0' + ((na >> 0) & 0xf) : 'a' + ((na >> 0) & 0xf) - 10);
++		pvm_putc('}');
++	}
+ 	switch (next_mode) {
+ 	case PRV_M:
+ 		break;
+@@ -1104,6 +1175,18 @@
+ 		sbi_hart_hang();
+ 	}
+ 
++	pvm_putc('l');	/* PVM probe: last marker BEFORE the critical region (an ecalli here is safe:
++			 * everything it clobbers -- mstatus, next_addr -- is (re)written/reloaded below). */
++	/* ================= CRITICAL no-host-call region (ROOT CAUSE of the S-mode handoff '!F') =======
++	 * From here to the mret there must be NO ecalli (no pvm_putc). An ecalli's HW trap-entry clobbers
++	 * BOTH mepc and mstatus (it saves the trapped pc/priv there), AND -- because pvm_putc's asm
++	 * clobber list is only "a0","memory" -- the compiler keeps next_addr in a caller-saved reg that
++	 * the ecalli's host handler also corrupts. So a pvm_putc between the MSTATUS/MEPC setup and the
++	 * mret silently destroys the handoff target -> the JT-mapped mret maps GARBAGE -> '!F'. The real
++	 * (non-PVM) sbi_hart_switch_mode has no host-calls here. Sim-proven via gen_pvm_img.py
++	 * emit_handoff_clobber (ecalli between csr_rw mepc and mret -> FAILS) vs emit_handoff_rearm/the
++	 * clean path (PASSES). next_addr is RELOADED from the volatile pvm_smode_entry below so the
++	 * marker ecallis ABOVE (the {J|..} dump, 'f', 'l') cannot leave it corrupted in a caller reg. */
+ 	val = csr_read(CSR_MSTATUS);
+ 	val = INSERT_FIELD(val, MSTATUS_MPP, next_mode);
+ 	val = INSERT_FIELD(val, MSTATUS_MPIE, 0);
+@@ -1118,6 +1201,8 @@
+ 		val = INSERT_FIELD(val, MSTATUS_MPV, next_virt);
+ #endif
+ 	csr_write(CSR_MSTATUS, val);
++	if (next_mode == PRV_S)
++		next_addr = (unsigned long)pvm_smode_entry;	/* reload fresh (volatile) past the markers */
+ 	csr_write(CSR_MEPC, next_addr);
+ 
+ 	if (next_mode == PRV_S) {
+@@ -1140,6 +1225,14 @@
+ 		}
+ 	}
+ 
++	/* TEST: grant S/U full R/W/X to ALL memory via PMP0 (NAPOT, unlocked) before the M->S mret.
++	 * The M->M eret-via-jt reaches SMOK but M->S hits an illegal at PVM-pc 0x14 -- the S-mode payload
++	 * has no PMP access (the default PMP denies S/U when no entry matches; this pvm_smode_test handoff
++	 * bypasses OpenSBI's normal domain PMP setup). pmpaddr0=all-1s NAPOT = the whole space; cfg=0x1F
++	 * (NAPOT|R|W|X). CSR writes (no host-call), safe in this critical region. If this reaches SMOK,
++	 * the M->S failure is PMP (S-mode access), not the eret JT-map (which M->M already proved works). */
++	csr_write(CSR_PMPADDR0, ~0UL);
++	csr_write(CSR_PMPCFG0, 0x1FUL);
+ 	register unsigned long a0 asm("a0") = arg0;
+ 	register unsigned long a1 asm("a1") = arg1;
+ 	__asm__ __volatile__("mret" : : "r"(a0), "r"(a1));
 diff -ruN '--exclude=build' '--exclude=*.o' '--exclude=*.a' '--exclude=*.d' '--exclude=*.cmd' '--exclude=*.bin' '--exclude=*.elf' '--exclude=*.polkavm' '--exclude=*.img' '--exclude=*.dtb' '--exclude=*.bak*' '--exclude=.stamp*' '--exclude=*.orig' '--exclude=*.rej' '--exclude=.git' ./lib/sbi/sbi_hfence.S /home/claude/pvm/cva6-sdk/buildroot/output/build/opensbi-1.7/lib/sbi/sbi_hfence.S
 --- a/lib/sbi/sbi_hfence.S	2025-06-30 05:07:30.000000000 +0200
 +++ b/lib/sbi/sbi_hfence.S	2026-05-14 21:36:03.057013742 +0200
