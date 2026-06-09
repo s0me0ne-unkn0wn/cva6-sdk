@@ -1,0 +1,262 @@
+--- a/arch/riscv/config.mk	2026-01-05 21:49:22.000000000 +0100
++++ b/arch/riscv/config.mk	2026-06-09 11:11:54.775738944 +0200
+@@ -35,9 +35,13 @@
+ PLATFORM_ELFFLAGS	+= -B riscv -O elf64-$(large-endian)riscv
+ endif
+ 
+-PLATFORM_CPPFLAGS	+= -ffixed-x3 -fpic
++# PVM port: drop -fpic (no GOT; PC-relative under medany) and link -no-pie so
++# the 1808 dynamic relocations collapse; --emit-relocs keeps static relocs for
++# polkatool. PVM has no gp(x3): gd is repinned to s1(x9) (see global_data.h);
++# s0(x8) is the frame pointer (GCC refuses it as a global reg var), so use x9.
++PLATFORM_CPPFLAGS	+= -ffixed-x9
+ PLATFORM_RELFLAGS	+= -fno-common -ffunction-sections -fdata-sections
+-LDFLAGS_u-boot		+= --gc-sections -static -pie
++LDFLAGS_u-boot		+= --gc-sections -static -no-pie --emit-relocs
+ 
+ EFI_CRT0		:= crt0_riscv_efi.o
+ EFI_RELOC		:= reloc_riscv_efi.o
+--- a/arch/riscv/include/asm/global_data.h	2026-01-05 21:49:22.000000000 +0100
++++ b/arch/riscv/include/asm/global_data.h	2026-06-09 11:12:04.357954384 +0200
+@@ -57,23 +57,26 @@
+ {
+ 	gd_t *gd_ptr;
+ 
+-	__asm__ volatile ("mv %0, gp\n" : "=r" (gd_ptr));
++	/* PVM: gd repinned gp(x3)->s1(x9); PVM has no gp register. */
++	__asm__ volatile ("mv %0, s1\n" : "=r" (gd_ptr));
+ 
+ 	return gd_ptr;
+ }
+ 
+ #else
+ 
+-#define DECLARE_GLOBAL_DATA_PTR register gd_t *gd asm ("gp")
++/* PVM: gd repinned gp(x3)->s1(x9); PVM has no gp. config.mk reserves -ffixed-x9.
++ * (s0/x8 is the frame pointer, which GCC refuses as a global register variable.) */
++#define DECLARE_GLOBAL_DATA_PTR register gd_t *gd asm ("s1")
+ 
+ #endif
+ 
+ static inline void set_gd(gd_t *gd_ptr)
+ {
+ #ifdef CONFIG_64BIT
+-	asm volatile("ld gp, %0\n" : : "m"(gd_ptr));
++	asm volatile("ld s1, %0\n" : : "m"(gd_ptr));
+ #else
+-	asm volatile("lw gp, %0\n" : : "m"(gd_ptr));
++	asm volatile("lw s1, %0\n" : : "m"(gd_ptr));
+ #endif
+ }
+ 
+--- a/arch/riscv/cpu/start.S	2026-06-09 11:30:52.390542663 +0200
++++ b/arch/riscv/cpu/start.S	2026-06-09 11:28:33.629199572 +0200
+@@ -16,6 +16,31 @@
+ #include <asm/encoding.h>
+ #include <generated/asm-offsets.h>
+ 
++/*
++ * PVM port: declare the program entry point for the polkavm linker. Without a
++ * .polkavm_exports note naming an entry, polkatool keeps only code reachable
++ * from an export and emits an (otherwise empty) image. Mirrors the OpenSBI PVM
++ * port. The extra .polkavm_* sections are benign for a non-PVM link.
++ */
++	.pushsection .polkavm_metadata, "a", %progbits
++_pvm_entry_name:
++	.asciz	"_start"
++_pvm_entry_name_end:
++_pvm_entry_metadata:
++	.byte	1					/* version */
++	.word	0					/* flags */
++	.word	_pvm_entry_name_end - _pvm_entry_name - 1	/* name length */
++	.quad	_pvm_entry_name				/* name pointer (R_RISCV_64) */
++	.byte	0					/* input regs */
++	.byte	0					/* output regs */
++	.popsection
++
++	.pushsection .polkavm_exports, "R", %note
++	.byte	1					/* entry count */
++	.quad	_pvm_entry_metadata
++	.quad	_start
++	.popsection
++
+ #ifdef CONFIG_32BIT
+ #define LREG			lw
+ #define SREG			sw
+@@ -47,15 +72,17 @@
+ 	 * Save hart id and dtb pointer. The thread pointer register is not
+ 	 * modified by C code. It is used by secondary_hart_loop.
+ 	 */
+-	mv	tp, a0
+-	mv	s1, a1
++	/* PVM: no tp register; hartid stays in a0 (single hart -> boot_hart=0).
++	 * gd is repinned to s1, so the dtb pointer (was s1) moves to s0. */
++	mv	s0, a1
+ 
+ 	/*
+ 	 * Set the global data pointer to a known value in case we get a very
+ 	 * early trap. The global data pointer will be set its actual value only
+ 	 * after it has been initialized.
++	 * PVM: gd is repinned from gp(x3) to s1(x9); see global_data.h.
+ 	 */
+-	mv	gp, zero
++	mv	s1, zero
+ 
+ 	/*
+ 	 * Set the trap handler. This must happen after initializing gp because
+@@ -134,10 +161,11 @@
+ 	jal	board_init_f_alloc_reserve
+ 
+ 	/*
+-	 * Save global data pointer for later. We don't set it here because it
+-	 * is not initialized yet.
++	 * Save global data pointer for later. PVM: gd lives in s1; stash the
++	 * reserve-area pointer there now (harts_early_init is empty and never
++	 * dereferences gd, so the not-yet-initialized value is harmless).
+ 	 */
+-	mv	s0, a0
++	mv	s1, a0
+ 
+ 
+ 	/* Configure proprietary settings and customized CSRs of harts */
+@@ -179,12 +207,12 @@
+ #endif
+ #endif
+ 	
+-	mv      a0, s0
++	mv      a0, s1			/* PVM: gd ptr is in s1 */
+ 	jal	board_init_f_init_reserve
+ 
+-	SREG	s1, GD_FIRMWARE_FDT_ADDR(gp)
+-	/* save the boot hart id to global_data */
+-	SREG	tp, GD_BOOT_HART(gp)
++	SREG	s0, GD_FIRMWARE_FDT_ADDR(s1)	/* dtb (in s0) -> gd->firmware_fdt */
++	/* PVM: single hart, no tp -> boot_hart = 0 */
++	SREG	zero, GD_BOOT_HART(s1)
+ 
+ #if !CONFIG_IS_ENABLED(XIP)
+ #ifdef CONFIG_AVAILABLE_HARTS
+@@ -197,8 +225,9 @@
+ 	 * Set the global data pointer only when gd_t has been initialized.
+ 	 * This was already set by arch_setup_gd on the boot hart, but all other
+ 	 * harts' global data pointers gets set here.
++	 * PVM: gd lives in s0 and was already set by arch_setup_gd (boot hart);
++	 * single hart -> the old `mv gp,s0` is redundant and gp does not exist.
+ 	 */
+-	mv	gp, s0
+ #ifdef CONFIG_AVAILABLE_HARTS
+ 	la	t0, available_harts_lock
+ 	li	t1, 1
+--- a/arch/riscv/cpu/mtrap.S	2026-06-09 11:30:52.390470607 +0200
++++ b/arch/riscv/cpu/mtrap.S	2026-06-09 11:09:43.899796520 +0200
+@@ -32,8 +32,9 @@
+ 	addi sp, sp, -32 * REGBYTES
+ 	SREG x1,   1 * REGBYTES(sp)
+ 	SREG x2,   2 * REGBYTES(sp)
+-	SREG x3,   3 * REGBYTES(sp)
+-	SREG x4,   4 * REGBYTES(sp)
++	/* PVM: no gp(x3)/tp(x4); zero their pt_regs slots (mirror x16-x31). */
++	SREG x0,   3 * REGBYTES(sp)
++	SREG x0,   4 * REGBYTES(sp)
+ 	SREG x5,   5 * REGBYTES(sp)
+ 	SREG x6,   6 * REGBYTES(sp)
+ 	SREG x7,   7 * REGBYTES(sp)
+@@ -92,8 +93,7 @@
+ 	csrw MODE_PREFIX(epc), a0
+ 
+ 	LREG x1,   1 * REGBYTES(sp)
+-	LREG x3,   3 * REGBYTES(sp)
+-	LREG x4,   4 * REGBYTES(sp)
++	/* PVM: no gp(x3)/tp(x4) to restore. */
+ 	LREG x5,   5 * REGBYTES(sp)
+ 	LREG x6,   6 * REGBYTES(sp)
+ 	LREG x7,   7 * REGBYTES(sp)
+--- a/arch/riscv/lib/sbi.c	2026-06-09 11:30:52.390664690 +0200
++++ b/arch/riscv/lib/sbi.c	2026-06-09 11:27:30.267774700 +0200
+@@ -11,6 +11,40 @@
+ #include <asm/encoding.h>
+ #include <asm/sbi.h>
+ 
++#ifdef CONFIG_ARCH_RV64E
++/*
++ * PVM port: SBI calls are lowered to a PVM `ecalli` host-call. At S-mode a
++ * guest `ecalli` traps to OpenSBI's trap handler (mcause = ENV_CALL_S). The
++ * polkavm linker recognises the `.insn r 0xb,0,0,zero,zero,zero` marker
++ * followed by an 8-byte pointer (R_RISCV_64) to a .polkavm_metadata
++ * ExternMetadataV2 record and lowers the pair to `ecalli <index>`.
++ *
++ * RUNTIME CAVEAT (wall #5, not solved here): a PVM `ecalli` preserves only a0
++ * across the call; EID/FID (t0/t1) and args a1-a5 do not yet survive the trap,
++ * so a real multi-arg SBI round-trip needs the SBI-ABI-over-ecalli work on the
++ * OpenSBI side (mirror of the cont.29 EID-in-a0 packing). This change makes the
++ * image link as PVM; it does not yet make every SBI call functional.
++ */
++asm (
++	".pushsection .polkavm_metadata, \"a\", %progbits\n"
++	".globl uboot_sbi_md\n"
++	"uboot_sbi_sym:\n"
++	"	.asciz \"sbi_ecall\"\n"
++	"uboot_sbi_sym_end:\n"
++	"uboot_sbi_md:\n"
++	"	.byte 2\n"					/* version */
++	"	.word 0\n"					/* flags */
++	"	.word uboot_sbi_sym_end - uboot_sbi_sym - 1\n"	/* symbol_length */
++	"	.quad uboot_sbi_sym\n"				/* symbol pointer (R_RISCV_64) */
++	"	.byte 6\n"					/* input_regs = a0-a5 */
++	"	.byte 2\n"					/* output_regs = a0-a1 */
++	"	.byte 1\n"					/* has_index = true */
++	"	.word 0\n"					/* index 0 -> ecalli 0 */
++	".popsection\n"
++);
++extern char uboot_sbi_md;
++#endif
++
+ struct sbiret sbi_ecall(int ext, int fid, unsigned long arg0,
+ 			unsigned long arg1, unsigned long arg2,
+ 			unsigned long arg3, unsigned long arg4,
+@@ -28,7 +62,9 @@
+ 	/* RV64E: EXT in t0, FID in t1 (a6/a7 don't exist) */
+ 	register uintptr_t t0r asm ("t0") = (uintptr_t)(ext);
+ 	register uintptr_t t1r asm ("t1") = (uintptr_t)(fid);
+-	asm volatile ("ecall"
++	/* PVM: `ecall` -> `ecalli` host-call marker (lowered via uboot_sbi_md). */
++	asm volatile (".insn r 0xb, 0, 0, zero, zero, zero\n"
++		      ".quad uboot_sbi_md\n"
+ 		      : "+r" (a0), "+r" (a1)
+ 		      : "r" (a2), "r" (a3), "r" (a4), "r" (a5),
+ 			"r" (t0r), "r" (t1r)
+--- a/lib/lmb.c	2026-01-05 21:49:22.000000000 +0100
++++ b/lib/lmb.c	2026-06-09 11:24:43.865032670 +0200
+@@ -568,9 +568,16 @@
+ 		lmb_reserve(rsv_start, bank_end - rsv_start - pram + 1,
+ 			    LMB_NOOVERWRITE);
+ 
+-		if (gd->flags & GD_FLG_SKIP_RELOC)
+-			lmb_reserve((phys_addr_t)(uintptr_t)_start,
+-				    gd->mon_len, LMB_NOOVERWRITE);
++		/*
++		 * PVM (Harvard) port: the U-Boot "image" is PVM bytecode living
++		 * in the separate code address space, NOT in the data RAM
++		 * aperture, so there is no in-RAM image region for LMB to reserve.
++		 * Also, &_start is a CODE symbol; taking it as a data address
++		 * yields an invalid PVM code address (here _start - 1, odd) that
++		 * polkatool cannot relocate. The stack reservation above (real
++		 * data) is the meaningful one for PVM.
++		 */
++		/* image reservation skipped for PVM (see above) */
+ 
+ 		break;
+ 	}
+--- a/Makefile	2026-01-05 21:49:22.000000000 +0100
++++ b/Makefile	2026-06-09 10:58:16.261342692 +0200
+@@ -2041,7 +2041,9 @@
+ 	$(call cmd,u-boot__) common/system_map.o
+ endif
+ 
+-ifeq ($(CONFIG_RISCV),y)
++# PVM port: prelink-riscv pre-applies PIE dynamic relocations; with the -no-pie
++# PVM build there is no dynamic section, so gate it on a PIE build only.
++ifeq ($(CONFIG_RISCV)$(CONFIG_POSITION_INDEPENDENT),yy)
+ 	@tools/prelink-riscv $@
+ endif
+ 
