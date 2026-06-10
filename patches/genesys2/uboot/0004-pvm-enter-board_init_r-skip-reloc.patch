@@ -1,0 +1,38 @@
+PVM: enter board_init_r() directly under CONFIG_SKIP_RELOCATE
+
+PolkaVM uses a Harvard, jump-table-indexed code model, so relocate_code()
+-- which byte-copies U-Boot's code to a new address and jumps to the copy --
+cannot work (code is not byte-addressable data). With CONFIG_SKIP_RELOCATE the
+stock jump_to_copy() merely `return 0`s, so board_init_f() falls through to its
+NOTREACHED hang() and the boot dies right after the DRAM banner.
+
+Call board_init_r() directly instead: a plain C call that polkatool resolves
+through the jump table, with no code copy. gd->new_gd is already a valid
+in-aperture copy (setup_reloc() memcpy'd it). FPGA-proven on Genesys2: U-Boot
+then reaches the autoboot prompt + runs bootcmd.
+
+Upstream status: PVM-specific, not for upstream.
+
+--- a/common/board_f.c
++++ b/common/board_f.c
+@@ -773,8 +773,18 @@
+ 
+ static int jump_to_copy(void)
+ {
+-	if (gd->flags & GD_FLG_SKIP_RELOC)
+-		return 0;
++	if (gd->flags & GD_FLG_SKIP_RELOC) {
++		/*
++		 * PVM/Harvard: code lives in a separate JT-indexed segment and
++		 * cannot be byte-copied or relocated. We already execute at the
++		 * link address, so skip relocate_code() and enter board_init_r()
++		 * directly -- a normal C call that polkatool resolves through the
++		 * jump table. Without this, jump_to_copy() merely returns and
++		 * board_init_f() falls through to its NOTREACHED hang().
++		 */
++		board_init_r((gd_t *)gd->new_gd, gd->relocaddr);
++		return 0;	/* NOTREACHED: board_init_r() does not return */
++	}
+ 	/*
+ 	 * x86 is special, but in a nice way. It uses a trampoline which
+ 	 * enables the dcache if possible.

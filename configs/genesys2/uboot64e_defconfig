@@ -14,6 +14,9 @@ CONFIG_ARCH_RV64E=y
 CONFIG_RISCV_ISA_C=y
 CONFIG_RISCV_ISA_A=y
 CONFIG_RISCV_SMODE=y
+# PVM/Harvard: the arch memset is a Duff's-device computed jump, incompatible with
+# the JT-indexed code model; use the C memset. (memcpy is unaffected, left =y.)
+# CONFIG_USE_ARCH_MEMSET is not set
 # CONFIG_CC_OPTIMIZE_FOR_DEBUG is not set
 CONFIG_FIT=y
 # CONFIG_LEGACY_IMAGE_FORMAT is not set
