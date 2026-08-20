@@ -1,0 +1,243 @@
+PVM-CVA6 B1: pre-linked userspace (manifest exec) for the PVM guest kernel
+
+PolkaVM-Harvard cannot load new code at runtime, so the first userspace
+rides inside the kernel image ("B1 pre-linked userspace"):
+
+- arch/riscv/kernel/pvm_uexec.S: a tiny U-mode program (write "UEXEC!\n"
+  + exit(0) via the RV64E number-in-t0 syscall ABI). Syscalls are PVM
+  ecalli via the `.insn r 0xb,0,0` + ExternMetadataV2 marker pair (the
+  U-Boot-port convention); at U-mode the core delivers a guest ecalli to
+  the guest's own mtvec with cause=ENV_CALL_UMODE -- a native syscall.
+- arch/riscv/kernel/head.S: a second .polkavm_exports record naming
+  uexec_entry (the section is a SEQUENCE of {version,metadata,code}
+  records, not count+pairs).
+- fs/binfmt_pvm_manifest.c: execve() support for a 24-byte /init
+  manifest ("PVM\x01" + entry PVM-pc + stack size): allocate an
+  anonymous NOMMU stack and start_thread() straight into the named
+  PVM-pc. The entry pc is read off `polkatool disassemble` at build
+  time (byte offset of the export block's first instruction, DECIMAL).
+
+Applies on top of 0003. Silicon-proven on Genesys2 2026-08-20: full
+exec -> U-mode -> write+exit -> "Attempted to kill init! exitcode=0x0".
+
+diff --git a/arch/riscv/kernel/head.S b/arch/riscv/kernel/head.S
+--- a/arch/riscv/kernel/head.S
++++ b/arch/riscv/kernel/head.S
+@@ -37,9 +37,17 @@
+ 	.popsection
+ 
+ 	.pushsection .polkavm_exports, "R", %note
+-	.byte	1					/* entry count */
++	/* a SEQUENCE of records, each: version byte (1) + metadata ptr + code ptr
++	 * (polkatool extract_exports loops "read version; read quad; read quad") */
++	.byte	1					/* record version */
+ 	.quad	_pvm_entry_metadata
+ 	.quad	_start
++	/* export #1: the pre-linked B1 userspace probe (pvm_uexec.S); its PVM-pc
++	 * is read off `polkatool disassemble` and named by the /init manifest
++	 * (fs/binfmt_pvm_manifest.c). */
++	.byte	1					/* record version */
++	.quad	uexec_entry_metadata
++	.quad	uexec_entry
+ 	.popsection
+ 
+ __HEAD
+diff --git a/arch/riscv/kernel/Makefile b/arch/riscv/kernel/Makefile
+--- a/arch/riscv/kernel/Makefile
++++ b/arch/riscv/kernel/Makefile
+@@ -47,6 +47,7 @@
+ always-$(KBUILD_BUILTIN) += vmlinux.lds
+ 
+ obj-y	+= head.o
++obj-y	+= pvm_uexec.o
+ obj-y	+= soc.o
+ obj-$(CONFIG_RISCV_ALTERNATIVE) += alternative.o
+ obj-y	+= cpu.o
+diff --git a/fs/Makefile b/fs/Makefile
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -39,6 +39,7 @@
+ obj-$(CONFIG_COMPAT_BINFMT_ELF)	+= compat_binfmt_elf.o
+ obj-$(CONFIG_BINFMT_ELF_FDPIC)	+= binfmt_elf_fdpic.o
+ obj-$(CONFIG_BINFMT_FLAT)	+= binfmt_flat.o
++obj-y				+= binfmt_pvm_manifest.o
+ 
+ obj-$(CONFIG_FS_STACK)		+= backing-file.o
+ obj-$(CONFIG_FS_MBCACHE)	+= mbcache.o
+diff --git a/arch/riscv/kernel/pvm_uexec.S b/arch/riscv/kernel/pvm_uexec.S
+--- /dev/null
++++ b/arch/riscv/kernel/pvm_uexec.S
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0
++ *
++ * PVM port, B1 "pre-linked userspace" probe: a tiny U-mode user program whose
++ * PVM bytecode is linked INTO the kernel image (PolkaVM-Harvard forbids loading
++ * new code at runtime, so the first real userspace rides along with the kernel;
++ * /init in the initramfs is then a 24-byte manifest naming this program's
++ * entry PVM-pc -- see fs/binfmt_pvm_manifest.c).
++ *
++ * The program: write(1, "UEXEC!\n", 7); exit(0) -- via the RV64E Linux syscall
++ * ABI (number in t0, args in a0..). A syscall is a PVM `ecalli`: the polkavm
++ * linker recognises the `.insn r 0xb,0,0,zero,zero,zero` marker + an 8-byte
++ * pointer to an ExternMetadataV2 record and lowers the pair to `ecalli <index>`
++ * (the same convention as the U-Boot PVM port). At U-mode the cva6-pvm core
++ * delivers a guest ecalli to the guest's own mtvec with mcause=ENV_CALL_UMODE
++ * and the skip-class mepc, i.e. it IS a native Linux syscall trap.
++ */
++#include <linux/linkage.h>
++
++	/* ecalli import record (ExternMetadataV2) */
++	.pushsection .polkavm_metadata, "a", %progbits
++uexec_sc_sym:
++	.asciz	"linux_syscall"
++uexec_sc_sym_end:
++	.globl	uexec_sc_md
++uexec_sc_md:
++	.byte	2					/* version */
++	.word	0					/* flags */
++	.word	uexec_sc_sym_end - uexec_sc_sym - 1	/* symbol_length */
++	.quad	uexec_sc_sym				/* symbol ptr (R_RISCV_64) */
++	.byte	6					/* input_regs  = a0-a5 */
++	.byte	2					/* output_regs = a0-a1 */
++	.byte	1					/* has_index */
++	.word	0					/* index 0 -> ecalli 0 */
++
++	/* export-name record for the uexec_entry .polkavm_exports entry (head.S) */
++uexec_name:
++	.asciz	"uexec_entry"
++uexec_name_end:
++	.globl	uexec_entry_metadata
++uexec_entry_metadata:
++	.byte	1					/* version */
++	.word	0					/* flags */
++	.word	uexec_name_end - uexec_name - 1		/* name length */
++	.quad	uexec_name				/* name ptr (R_RISCV_64) */
++	.byte	0					/* input regs */
++	.byte	0					/* output regs */
++	.popsection
++
++	.macro	pvm_syscall
++	.insn	r 0xb, 0, 0, zero, zero, zero
++	.quad	uexec_sc_md
++	.endm
++
++	.section .text
++	.balign	8
++SYM_CODE_START(uexec_entry)
++	li	t0, 64			/* __NR_write (RV64E: nr in t0/x5) */
++	li	a0, 1			/* stdout */
++	lla	a1, uexec_msg
++	li	a2, 7
++	pvm_syscall
++	li	t0, 93			/* __NR_exit */
++	li	a0, 0
++	pvm_syscall
++1:	j	1b
++SYM_CODE_END(uexec_entry)
++
++	.section .rodata
++uexec_msg:
++	.ascii	"UEXEC!\n"
+diff --git a/fs/binfmt_pvm_manifest.c b/fs/binfmt_pvm_manifest.c
+--- /dev/null
++++ b/fs/binfmt_pvm_manifest.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * binfmt_pvm_manifest: execve() support for PVM pre-linked userspace (B1).
++ *
++ * On cva6-pvm the CPU executes PolkaVM bytecode from an immutable Harvard
++ * code region; a process image cannot be paged/copied into memory and jumped
++ * to like a normal ELF. In the B1 bring-up model the userspace program's
++ * bytecode is linked INTO the kernel image (arch/riscv/kernel/pvm_uexec.S)
++ * and a file in the initramfs merely NAMES its entry point:
++ *
++ *   struct pvm_manifest {
++ *       char magic[4];      // "PVM\x01"
++ *       u32  flags;         // 0
++ *       u64  entry_pvm_pc;  // PVM program counter of the entry (from
++ *                           //   polkatool disassemble: '@pc [export #N ...]')
++ *       u64  stack_size;    // 0 -> default
++ *   };
++ *
++ * exec of such a file allocates an anonymous NOMMU stack and start_thread()s
++ * straight into the named PVM-pc in U-mode. Syscalls arrive as guest ecalli
++ * traps (mcause=ENV_CALL_UMODE, RV64E number-in-t0 ABI) -- the normal kernel
++ * syscall path.
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/binfmts.h>
++#include <linux/mman.h>
++#include <linux/mm.h>
++#include <linux/personality.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/task_stack.h>
++#include <linux/sizes.h>
++
++#define PVM_MANIFEST_MAGIC	"PVM\x01"
++#define PVM_DEFAULT_STACK	SZ_64K
++
++struct pvm_manifest {
++	char magic[4];
++	u32  flags;
++	u64  entry_pvm_pc;
++	u64  stack_size;
++} __packed;
++
++static int load_pvm_manifest_binary(struct linux_binprm *bprm)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct pvm_manifest m;
++	unsigned long stack_size, stack_base, sp;
++	int ret;
++
++	memcpy(&m, bprm->buf, sizeof(m));
++	if (memcmp(m.magic, PVM_MANIFEST_MAGIC, 4) != 0)
++		return -ENOEXEC;
++	if (m.flags != 0)
++		return -EINVAL;
++
++	stack_size = m.stack_size ?: PVM_DEFAULT_STACK;
++	stack_size = PAGE_ALIGN(stack_size);
++
++	ret = begin_new_exec(bprm);
++	if (ret)
++		return ret;
++
++	/* point of no return */
++	set_personality(PER_LINUX);
++	setup_new_exec(bprm);
++
++	stack_base = vm_mmap(NULL, 0, stack_size, PROT_READ | PROT_WRITE,
++			     MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	if (IS_ERR_VALUE(stack_base))
++		return (int)stack_base;
++
++	/* 16-byte aligned top, small scratch headroom; no argv for the probe */
++	sp = (stack_base + stack_size - 64) & ~15UL;
++	current->mm->start_stack = sp;
++	current->mm->start_code = 0;
++	current->mm->start_data = stack_base;
++	current->mm->start_brk = stack_base;
++
++	finalize_exec(bprm);
++	pr_info("pvm_manifest: exec '%s' -> PVM-pc 0x%llx sp 0x%lx\n",
++		bprm->filename, m.entry_pvm_pc, sp);
++	start_thread(regs, (unsigned long)m.entry_pvm_pc, sp);
++	return 0;
++}
++
++static struct linux_binfmt pvm_manifest_format = {
++	.module		= THIS_MODULE,
++	.load_binary	= load_pvm_manifest_binary,
++};
++
++static int __init init_pvm_manifest_binfmt(void)
++{
++	register_binfmt(&pvm_manifest_format);
++	return 0;
++}
++core_initcall(init_pvm_manifest_binfmt);

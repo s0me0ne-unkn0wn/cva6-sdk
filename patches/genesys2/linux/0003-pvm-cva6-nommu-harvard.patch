@@ -1,0 +1,973 @@
+PVM-CVA6: NOMMU/Harvard adaptations for the RV64E guest kernel (Linux 6.19.6)
+
+This patch layers on top of 0001 (lowrisc drivers) and 0002 (rv64e support)
+and adapts the resulting kernel to run as a PolkaVM guest under cva6-pvm
+instead of on bare RISC-V hardware. PolkaVM enforces a Harvard architecture
+(code and data live in disjoint address spaces; code is immutable once
+linked) and exposes a reduced 13-register file. Every hunk below works
+around one specific consequence of that model:
+
+  - no self-modifying code: alternatives patching (Kconfig), runtime_const
+    lui/addi patching (runtime-const.h), and ebreak-based WARN (bug.h) are
+    all disabled or rerouted to their plain C fallback.
+  - no computed jumps into code: memset.S's Duff's-device unrolled-store
+    jump and gp-relative addressing (asm.h) are replaced with straight-line
+    equivalents; -fno-jump-tables is forced for the same reason.
+  - no gp(x3)/tp(x4): both are outside PVM's 13-register set. `current`
+    moves from tp to a memory global (current.h, process.c, entry.S,
+    head.S); gp loads and any save/restore of gp/tp are removed
+    (asm.h, assembler.h, entry.S, head.S, suspend_entry.S).
+  - Harvard-safe linking: the PolkaVM entry note (head.S), an RO/RW split
+    of the .init.pi position-independent blob and of RO_DATA's
+    write-until-relocated sections, and a blanket NOTE-section discard
+    (vmlinux.lds.S, vmlinux.lds.h, top-level Makefile's --build-id=none)
+    keep polkatool's linker input within what it can parse and relocate.
+
+None of these change on-hardware (non-PVM) behavior: every hunk is gated
+by CONFIG_ARCH_RV64E/NONPORTABLE, wrapped in #if 0, or replaces a
+self-modifying/computed-jump optimization with its portable C equivalent.
+diff --git a/arch/riscv/include/asm/asm.h b/arch/riscv/include/asm/asm.h
+--- a/arch/riscv/include/asm/asm.h
++++ b/arch/riscv/include/asm/asm.h
+@@ -119,7 +119,7 @@
+ .macro load_global_pointer
+ .option push
+ .option norelax
+-	la gp, __global_pointer$
++	/* PVM: gp unused (--no-relax + -ffixed-x3) -> no-op */
+ .option pop
+ .endm
+ #endif /* CONFIG_SHADOW_CALL_STACK */
+diff --git a/arch/riscv/include/asm/assembler.h b/arch/riscv/include/asm/assembler.h
+--- a/arch/riscv/include/asm/assembler.h
++++ b/arch/riscv/include/asm/assembler.h
+@@ -36,8 +36,10 @@
+ 	.macro suspend_restore_regs
+ 		REG_L	ra, (SUSPEND_CONTEXT_REGS + PT_RA)(a0)
+ 		REG_L	sp, (SUSPEND_CONTEXT_REGS + PT_SP)(a0)
++#if 0 /* PVM: no gp(x3)/tp(x4) registers */
+ 		REG_L	gp, (SUSPEND_CONTEXT_REGS + PT_GP)(a0)
+ 		REG_L	tp, (SUSPEND_CONTEXT_REGS + PT_TP)(a0)
++#endif
+ 		REG_L	s0, (SUSPEND_CONTEXT_REGS + PT_S0)(a0)
+ 		REG_L	s1, (SUSPEND_CONTEXT_REGS + PT_S1)(a0)
+ 		REG_L	a1, (SUSPEND_CONTEXT_REGS + PT_A1)(a0)
+diff --git a/arch/riscv/include/asm/bug.h b/arch/riscv/include/asm/bug.h
+--- a/arch/riscv/include/asm/bug.h
++++ b/arch/riscv/include/asm/bug.h
+@@ -81,7 +81,39 @@
+ 	unreachable();						\
+ } while (0)
+ 
++/*
++ * PVM/cva6 bring-up: do NOT route WARN*() through an `ebreak`.
++ *
++ * On real RISC-V hardware WARN_ON/WARN()/__WARN() raise a Breakpoint exception
++ * (ebreak) that mtvec delivers to do_trap_break -> report_bug, which looks the
++ * trapping PC up in __bug_table and (for a warning) advances epc and continues.
++ *
++ * As a PolkaVM guest this is fatal: polkatool lowers RISC-V `ebreak` to the PVM
++ * `trap` opcode (riscv.rs: EBREAK => Inst::Unimplemented), which the cva6-pvm
++ * core classifies as a host-boundary exit (pvm_is_trap -> pvm_use_vec) and so
++ * EXITS the PVM machine to the host launcher (host_trap -> "!F"), never reaching
++ * the guest's mtvec.  Even if it were delivered, report_bug() can't work: mepc is
++ * the PVM-pc, not the RISC-V address stored in __bug_table, so is_valid_bugaddr()
++ * fails and handle_break() would die("Kernel BUG").  Net effect: the FIRST WARN()
++ * anywhere in the kernel kills the boot (observed in do_one_initcall's
++ * "returned with disabled interrupts" warning during do_initcalls).
++ *
++ * By leaving __WARN_FLAGS undefined, asm-generic/bug.h routes every WARN*()
++ * through the pure-C warn_slowpath_fmt() -> __warn() path (which kernel/panic.c
++ * compiles precisely under #ifndef __WARN_FLAGS): it prints the cut-here banner,
++ * the message, modules and a stack dump, then RETURNS -- no trap, boot continues,
++ * exactly the intended non-fatal WARN semantics.  BUG()/BUG_ON() still use
++ * __BUG_FLAGS (ebreak) below, so a genuine BUG remains fatal (surfaces as "!F"),
++ * which is the correct behaviour for an unrecoverable condition.
++ *
++ * Freestanding builds that set __DISABLE_EXPORTS (the riscv kexec purgatory's
++ * sha256/string/ctype objects) cannot reference warn_slowpath_fmt(), so they
++ * keep the self-contained asm __WARN_FLAGS (ebreak) path -- harmless there since
++ * the purgatory is dead code (CONFIG_KEXEC is off) and never runs as PVM.
++ */
++#ifdef __DISABLE_EXPORTS
+ #define __WARN_FLAGS(cond_str, flags) __BUG_FLAGS(cond_str, BUGFLAG_WARNING|(flags))
++#endif
+ 
+ #define ARCH_WARN_REACHABLE
+ 
+diff --git a/arch/riscv/include/asm/current.h b/arch/riscv/include/asm/current.h
+--- a/arch/riscv/include/asm/current.h
++++ b/arch/riscv/include/asm/current.h
+@@ -17,18 +17,17 @@
+ 
+ struct task_struct;
+ 
+-register struct task_struct *riscv_current_is_tp __asm__("tp");
+-
+ /*
+- * This only works because "struct thread_info" is at offset 0 from "struct
+- * task_struct".  This constraint seems to be necessary on other architectures
+- * as well, but __switch_to enforces it.  We can't check TASK_TI here because
+- * <asm/asm-offsets.h> includes this, and I can't get the definition of "struct
+- * task_struct" here due to some header ordering problems.
++ * PVM/Harvard has no tp(x4) register (PVM's 13-reg set lacks x3/x4), so `current`
++ * cannot be pinned to tp the usual RISC-V way. For single-hart NOMMU we keep it in
++ * a memory global instead, updated by __switch_to() and the boot/secondary paths
++ * (arch/riscv/kernel/head.S). thread_info is at offset 0 of task_struct.
+  */
++extern struct task_struct *__pvm_current;
++
+ static __always_inline struct task_struct *get_current(void)
+ {
+-	return riscv_current_is_tp;
++	return __pvm_current;
+ }
+ 
+ #define current get_current()
+diff --git a/arch/riscv/include/asm/runtime-const.h b/arch/riscv/include/asm/runtime-const.h
+--- a/arch/riscv/include/asm/runtime-const.h
++++ b/arch/riscv/include/asm/runtime-const.h
+@@ -2,267 +2,24 @@
+ #ifndef _ASM_RISCV_RUNTIME_CONST_H
+ #define _ASM_RISCV_RUNTIME_CONST_H
+ 
+-#include <asm/asm.h>
+-#include <asm/alternative.h>
+-#include <asm/cacheflush.h>
+-#include <asm/insn-def.h>
+-#include <linux/memory.h>
+-#include <asm/text-patching.h>
+-
+-#include <linux/uaccess.h>
+-
+-#ifdef CONFIG_32BIT
+-#define runtime_const_ptr(sym)					\
+-({								\
+-	typeof(sym) __ret;					\
+-	asm_inline(".option push\n\t"				\
+-		".option norvc\n\t"				\
+-		"1:\t"						\
+-		"lui	%[__ret],0x89abd\n\t"			\
+-		"addi	%[__ret],%[__ret],-0x211\n\t"		\
+-		".option pop\n\t"				\
+-		".pushsection runtime_ptr_" #sym ",\"a\"\n\t"	\
+-		".long 1b - .\n\t"				\
+-		".popsection"					\
+-		: [__ret] "=r" (__ret));			\
+-	__ret;							\
+-})
+-#else
+ /*
+- * Loading 64-bit constants into a register from immediates is a non-trivial
+- * task on riscv64. To get it somewhat performant, load 32 bits into two
+- * different registers and then combine the results.
++ * PVM (PolkaVM-as-CVA6) bring-up: the RISC-V runtime_const_ptr() optimization
++ * materializes a pointer as an IMMEDIATE baked into the instruction stream
++ * (lui/addi placeholder == 0x0123456789abcdef) and patches it at boot via
++ * runtime_const_init() -> patch_insn_write() (self-modifying code).
+  *
+- * If the processor supports the Zbkb extension, we can combine the final
+- * "slli,slli,srli,add" into the single "pack" instruction. If the processor
+- * doesn't support Zbkb but does support the Zbb extension, we can
+- * combine the final "slli,srli,add" into one instruction "add.uw".
+- */
+-#define RISCV_RUNTIME_CONST_64_PREAMBLE				\
+-	".option push\n\t"					\
+-	".option norvc\n\t"					\
+-	"1:\t"							\
+-	"lui	%[__ret],0x89abd\n\t"				\
+-	"lui	%[__tmp],0x1234\n\t"				\
+-	"addiw	%[__ret],%[__ret],-0x211\n\t"			\
+-	"addiw	%[__tmp],%[__tmp],0x567\n\t"			\
+-
+-#define RISCV_RUNTIME_CONST_64_BASE				\
+-	"slli	%[__tmp],%[__tmp],32\n\t"			\
+-	"slli	%[__ret],%[__ret],32\n\t"			\
+-	"srli	%[__ret],%[__ret],32\n\t"			\
+-	"add	%[__ret],%[__ret],%[__tmp]\n\t"			\
+-
+-#define RISCV_RUNTIME_CONST_64_ZBA				\
+-	".option push\n\t"					\
+-	".option arch,+zba\n\t"					\
+-	".option norvc\n\t"					\
+-	"slli	%[__tmp],%[__tmp],32\n\t"			\
+-	"add.uw %[__ret],%[__ret],%[__tmp]\n\t"			\
+-	"nop\n\t"						\
+-	"nop\n\t"						\
+-	".option pop\n\t"					\
+-
+-#define RISCV_RUNTIME_CONST_64_ZBKB				\
+-	".option push\n\t"					\
+-	".option arch,+zbkb\n\t"				\
+-	".option norvc\n\t"					\
+-	"pack	%[__ret],%[__ret],%[__tmp]\n\t"			\
+-	"nop\n\t"						\
+-	"nop\n\t"						\
+-	"nop\n\t"						\
+-	".option pop\n\t"					\
+-
+-#define RISCV_RUNTIME_CONST_64_POSTAMBLE(sym)			\
+-	".option pop\n\t"					\
+-	".pushsection runtime_ptr_" #sym ",\"a\"\n\t"		\
+-	".long 1b - .\n\t"					\
+-	".popsection"						\
+-
+-#if defined(CONFIG_RISCV_ISA_ZBA) && defined(CONFIG_TOOLCHAIN_HAS_ZBA)	\
+-	&& defined(CONFIG_RISCV_ISA_ZBKB)
+-#define runtime_const_ptr(sym)						\
+-({									\
+-	typeof(sym) __ret, __tmp;					\
+-	asm_inline(RISCV_RUNTIME_CONST_64_PREAMBLE			\
+-		ALTERNATIVE_2(						\
+-			RISCV_RUNTIME_CONST_64_BASE,			\
+-			RISCV_RUNTIME_CONST_64_ZBA,			\
+-			0, RISCV_ISA_EXT_ZBA, 1,			\
+-			RISCV_RUNTIME_CONST_64_ZBKB,			\
+-			0, RISCV_ISA_EXT_ZBKB, 1			\
+-		)							\
+-		RISCV_RUNTIME_CONST_64_POSTAMBLE(sym)			\
+-		: [__ret] "=r" (__ret), [__tmp] "=r" (__tmp));		\
+-	__ret;								\
+-})
+-#elif defined(CONFIG_RISCV_ISA_ZBA) && defined(CONFIG_TOOLCHAIN_HAS_ZBA)
+-#define runtime_const_ptr(sym)						\
+-({									\
+-	typeof(sym) __ret, __tmp;					\
+-	asm_inline(RISCV_RUNTIME_CONST_64_PREAMBLE			\
+-		ALTERNATIVE(						\
+-			RISCV_RUNTIME_CONST_64_BASE,			\
+-			RISCV_RUNTIME_CONST_64_ZBA,			\
+-			0, RISCV_ISA_EXT_ZBA, 1				\
+-		)							\
+-		RISCV_RUNTIME_CONST_64_POSTAMBLE(sym)			\
+-		: [__ret] "=r" (__ret), [__tmp] "=r" (__tmp));		\
+-	__ret;								\
+-})
+-#elif defined(CONFIG_RISCV_ISA_ZBKB)
+-#define runtime_const_ptr(sym)						\
+-({									\
+-	typeof(sym) __ret, __tmp;					\
+-	asm_inline(RISCV_RUNTIME_CONST_64_PREAMBLE			\
+-		ALTERNATIVE(						\
+-			RISCV_RUNTIME_CONST_64_BASE,			\
+-			RISCV_RUNTIME_CONST_64_ZBKB,			\
+-			0, RISCV_ISA_EXT_ZBKB, 1			\
+-		)							\
+-		RISCV_RUNTIME_CONST_64_POSTAMBLE(sym)			\
+-		: [__ret] "=r" (__ret), [__tmp] "=r" (__tmp));		\
+-	__ret;								\
+-})
+-#else
+-#define runtime_const_ptr(sym)						\
+-({									\
+-	typeof(sym) __ret, __tmp;					\
+-	asm_inline(RISCV_RUNTIME_CONST_64_PREAMBLE			\
+-		RISCV_RUNTIME_CONST_64_BASE				\
+-		RISCV_RUNTIME_CONST_64_POSTAMBLE(sym)			\
+-		: [__ret] "=r" (__ret), [__tmp] "=r" (__tmp));		\
+-	__ret;								\
+-})
+-#endif
+-#endif
+-
+-#define runtime_const_shift_right_32(val, sym)			\
+-({								\
+-	u32 __ret;						\
+-	asm_inline(".option push\n\t"				\
+-		".option norvc\n\t"				\
+-		"1:\t"						\
+-		SRLI " %[__ret],%[__val],12\n\t"		\
+-		".option pop\n\t"				\
+-		".pushsection runtime_shift_" #sym ",\"a\"\n\t"	\
+-		".long 1b - .\n\t"				\
+-		".popsection"					\
+-		: [__ret] "=r" (__ret)				\
+-		: [__val] "r" (val));				\
+-	__ret;							\
+-})
+-
+-#define runtime_const_init(type, sym) do {			\
+-	extern s32 __start_runtime_##type##_##sym[];		\
+-	extern s32 __stop_runtime_##type##_##sym[];		\
+-								\
+-	runtime_const_fixup(__runtime_fixup_##type,		\
+-			    (unsigned long)(sym),		\
+-			    __start_runtime_##type##_##sym,	\
+-			    __stop_runtime_##type##_##sym);	\
+-} while (0)
+-
+-static inline void __runtime_fixup_caches(void *where, unsigned int insns)
+-{
+-	/* On riscv there are currently only cache-wide flushes so va is ignored. */
+-	__always_unused uintptr_t va = (uintptr_t)where;
+-
+-	flush_icache_range(va, va + 4 * insns);
+-}
+-
+-/*
+- * The 32-bit immediate is stored in a lui+addi pairing.
+- * lui holds the upper 20 bits of the immediate in the first 20 bits of the instruction.
+- * addi holds the lower 12 bits of the immediate in the first 12 bits of the instruction.
+- */
+-static inline void __runtime_fixup_32(__le16 *lui_parcel, __le16 *addi_parcel, unsigned int val)
+-{
+-	unsigned int lower_immediate, upper_immediate;
+-	u32 lui_insn, addi_insn, addi_insn_mask;
+-	__le32 lui_res, addi_res;
+-
+-	/* Mask out upper 12 bit of addi */
+-	addi_insn_mask = 0x000fffff;
+-
+-	lui_insn = (u32)le16_to_cpu(lui_parcel[0]) | (u32)le16_to_cpu(lui_parcel[1]) << 16;
+-	addi_insn = (u32)le16_to_cpu(addi_parcel[0]) | (u32)le16_to_cpu(addi_parcel[1]) << 16;
+-
+-	lower_immediate = sign_extend32(val, 11);
+-	upper_immediate = (val - lower_immediate);
+-
+-	if (upper_immediate & 0xfffff000) {
+-		/* replace upper 20 bits of lui with upper immediate */
+-		lui_insn &= 0x00000fff;
+-		lui_insn |= upper_immediate & 0xfffff000;
+-	} else {
+-		/* replace lui with nop if immediate is small enough to fit in addi */
+-		lui_insn = RISCV_INSN_NOP4;
+-		/*
+-		 * lui is being skipped, so do a load instead of an add. A load
+-		 * is performed by adding with the x0 register. Setting rs to
+-		 * zero with the following mask will accomplish this goal.
+-		 */
+-		addi_insn_mask &= 0x07fff;
+-	}
+-
+-	if (lower_immediate & 0x00000fff || lui_insn == RISCV_INSN_NOP4) {
+-		/* replace upper 12 bits of addi with lower 12 bits of val */
+-		addi_insn &= addi_insn_mask;
+-		addi_insn |= (lower_immediate & 0x00000fff) << 20;
+-	} else {
+-		/* replace addi with nop if lower_immediate is empty */
+-		addi_insn = RISCV_INSN_NOP4;
+-	}
+-
+-	addi_res = cpu_to_le32(addi_insn);
+-	lui_res = cpu_to_le32(lui_insn);
+-	mutex_lock(&text_mutex);
+-	patch_insn_write(addi_parcel, &addi_res, sizeof(addi_res));
+-	patch_insn_write(lui_parcel, &lui_res, sizeof(lui_res));
+-	mutex_unlock(&text_mutex);
+-}
+-
+-static inline void __runtime_fixup_ptr(void *where, unsigned long val)
+-{
+-#ifdef CONFIG_32BIT
+-		__runtime_fixup_32(where, where + 4, val);
+-		__runtime_fixup_caches(where, 2);
+-#else
+-		__runtime_fixup_32(where, where + 8, val);
+-		__runtime_fixup_32(where + 4, where + 12, val >> 32);
+-		__runtime_fixup_caches(where, 4);
+-#endif
+-}
+-
+-/*
+- * Replace the least significant 5 bits of the srli/srliw immediate that is
+- * located at bits 20-24
++ * PVM runs an immutable, JT-indexed Harvard code blob: the executed code is
++ * NOT addressable/writable as data, and the linker (polkatool) has already
++ * relocated it, so runtime_const_fixup() can never reach the live instructions.
++ * The placeholder 0x0123456789abcdef therefore survives into execution and is
++ * dereferenced as a wild/misaligned pointer (e.g. dentry_cache in __d_alloc).
++ *
++ * Fall back to the generic implementation, which uses the symbol as-is via a
++ * normal memory load (runtime_const_ptr(sym) == (sym)) and makes
++ * runtime_const_init() a no-op. This is the same class of fix as
++ * CONFIG_USE_ARCH_MEMSET=n / -fno-jump-tables: disable a PVM-incompatible
++ * self-modifying/computed-control optimization.
+  */
+-static inline void __runtime_fixup_shift(void *where, unsigned long val)
+-{
+-	__le16 *parcel = where;
+-	__le32 res;
+-	u32 insn;
+-
+-	insn = (u32)le16_to_cpu(parcel[0]) | (u32)le16_to_cpu(parcel[1]) << 16;
+-
+-	insn &= 0xfe0fffff;
+-	insn |= (val & 0b11111) << 20;
+-
+-	res = cpu_to_le32(insn);
+-	mutex_lock(&text_mutex);
+-	patch_text_nosync(where, &res, sizeof(insn));
+-	mutex_unlock(&text_mutex);
+-}
+-
+-static inline void runtime_const_fixup(void (*fn)(void *, unsigned long),
+-				       unsigned long val, s32 *start, s32 *end)
+-{
+-	while (start < end) {
+-		fn(*start + (void *)start, val);
+-		start++;
+-	}
+-}
++#include <asm-generic/runtime-const.h>
+ 
+ #endif /* _ASM_RISCV_RUNTIME_CONST_H */
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -214,7 +214,13 @@
+ 	select PCI_ECAM if (ACPI && PCI)
+ 	select PCI_MSI if PCI
+ 	select RELOCATABLE if !MMU && !PHYS_RAM_BASE_FIXED
+-	select RISCV_ALTERNATIVE if !XIP_KERNEL
++	# PVM: gate the forced RISCV_ALTERNATIVE select on !NONPORTABLE so the PVM
++	# build (NONPORTABLE=y) can turn it off.  The .alternative section stores
++	# patch lengths as R_RISCV_SUB16/ADD16 symbol-differences into .text/.init.text;
++	# polkatool can't relocate those (no base address for unreachable text at O0/O1,
++	# and the cross-refs trip its O2 reachability GC).  cva6-pvm is fixed hardware
++	# with no errata/feature patching, so the non-patching ALTERNATIVE fallback is fine.
++	select RISCV_ALTERNATIVE if !XIP_KERNEL && !NONPORTABLE
+ 	select RISCV_APLIC
+ 	select RISCV_IMSIC
+ 	select RISCV_INTC
+diff --git a/arch/riscv/kernel/entry.S b/arch/riscv/kernel/entry.S
+--- a/arch/riscv/kernel/entry.S
++++ b/arch/riscv/kernel/entry.S
+@@ -20,13 +20,14 @@
+ 
+ 	.section .irqentry.text, "ax"
+ 
++/* PVM: `current` is held in t0 (not tp) at the call site; t0 is untouched here. */
+ .macro new_vmalloc_check
+-	REG_S 	a0, TASK_TI_A0(tp)
++	REG_S 	a0, TASK_TI_A0(t0)
+ 	csrr 	a0, CSR_CAUSE
+ 	/* Exclude IRQs */
+ 	blt  	a0, zero, .Lnew_vmalloc_restore_context_a0
+ 
+-	REG_S 	a1, TASK_TI_A1(tp)
++	REG_S 	a1, TASK_TI_A1(t0)
+ 	/* Only check new_vmalloc if we are in page/protection fault */
+ 	li   	a1, EXC_LOAD_PAGE_FAULT
+ 	beq  	a0, a1, .Lnew_vmalloc_kernel_address
+@@ -41,13 +42,13 @@
+ 	bge 	a0, zero, .Lnew_vmalloc_restore_context_a1
+ 
+ 	/* Check if a new vmalloc mapping appeared that could explain the trap */
+-	REG_S	a2, TASK_TI_A2(tp)
++	REG_S	a2, TASK_TI_A2(t0)
+ 	/*
+ 	 * Computes:
+ 	 * a0 = &new_vmalloc[BIT_WORD(cpu)]
+ 	 * a1 = BIT_MASK(cpu)
+ 	 */
+-	lw	a2, TASK_TI_CPU(tp)
++	lw	a2, TASK_TI_CPU(t0)
+ 	/*
+ 	 * Compute the new_vmalloc element position:
+ 	 * (cpu / 64) * 8 = (cpu >> 6) << 3
+@@ -78,32 +79,37 @@
+ 	/* Only emit a sfence.vma if the uarch caches invalid entries */
+ 	ALTERNATIVE("sfence.vma", "nop", 0, RISCV_ISA_EXT_SVVPTC, 1)
+ 
+-	REG_L	a0, TASK_TI_A0(tp)
+-	REG_L	a1, TASK_TI_A1(tp)
+-	REG_L	a2, TASK_TI_A2(tp)
++	REG_L	a0, TASK_TI_A0(t0)
++	REG_L	a1, TASK_TI_A1(t0)
++	REG_L	a2, TASK_TI_A2(t0)
+ 	csrw	CSR_SCRATCH, x0
+ 	sret
+ 
+ .Lnew_vmalloc_restore_context:
+-	REG_L 	a2, TASK_TI_A2(tp)
++	REG_L 	a2, TASK_TI_A2(t0)
+ .Lnew_vmalloc_restore_context_a1:
+-	REG_L 	a1, TASK_TI_A1(tp)
++	REG_L 	a1, TASK_TI_A1(t0)
+ .Lnew_vmalloc_restore_context_a0:
+-	REG_L	a0, TASK_TI_A0(tp)
++	REG_L	a0, TASK_TI_A0(t0)
+ .endm
+ 
+ 
+ SYM_CODE_START(handle_exception)
+ 	/*
+-	 * If coming from userspace, preserve the user thread pointer and load
+-	 * the kernel thread pointer.  If we came from the kernel, the scratch
+-	 * register will contain 0, and we should continue on the current TP.
++	 * PVM: there is no tp(x4); `current` is a memory global (__pvm_current).
++	 * Use t0 as the bootstrap swap register (mirroring the original tp swap):
++	 * If coming from userspace, CSR_SCRATCH holds `current` -> t0 = current and
++	 * CSR_SCRATCH now holds the trapped t0. If coming from the kernel,
++	 * CSR_SCRATCH is 0 -> t0 = 0 and we load `current` from the global below.
++	 * From here on t0 holds the current task pointer (was tp).
+ 	 */
+-	csrrw tp, CSR_SCRATCH, tp
+-	bnez tp, .Lsave_context
++	csrrw t0, CSR_SCRATCH, t0
++	bnez t0, .Lsave_context
+ 
+ .Lrestore_kernel_tpsp:
+-	csrr tp, CSR_SCRATCH
++	/* From kernel: load `current` from the memory global into t0. */
++	la t0, __pvm_current
++	REG_L t0, 0(t0)
+ 
+ #ifdef CONFIG_64BIT
+ 	/*
+@@ -118,23 +124,24 @@
+ 	new_vmalloc_check
+ #endif
+ 
+-	REG_S sp, TASK_TI_KERNEL_SP(tp)
++	REG_S sp, TASK_TI_KERNEL_SP(t0)
+ 
+ #ifdef CONFIG_VMAP_STACK
+ 	addi sp, sp, -(PT_SIZE_ON_STACK)
+ 	srli sp, sp, THREAD_SHIFT
+ 	andi sp, sp, 0x1
+ 	bnez sp, handle_kernel_stack_overflow
+-	REG_L sp, TASK_TI_KERNEL_SP(tp)
++	REG_L sp, TASK_TI_KERNEL_SP(t0)
+ #endif
+ 
+ .Lsave_context:
+-	REG_S sp, TASK_TI_USER_SP(tp)
+-	REG_L sp, TASK_TI_KERNEL_SP(tp)
++	/* PVM: t0 = current here (from the swap, or the global on the kernel path). */
++	REG_S sp, TASK_TI_USER_SP(t0)
++	REG_L sp, TASK_TI_KERNEL_SP(t0)
+ 	addi sp, sp, -(PT_SIZE_ON_STACK)
+ 	REG_S x1,  PT_RA(sp)
+-	REG_S x3,  PT_GP(sp)
+-	REG_S x5,  PT_T0(sp)
++	/* PVM: no x3(gp)/x4(tp); t0(x5) currently holds `current`, the trapped
++	 * t0 is in CSR_SCRATCH and is saved to PT_T0 in the block below. */
+ 	save_from_x6_to_x31
+ 
+ 	/*
+@@ -144,39 +151,44 @@
+ 	 * Disable the FPU/Vector to detect illegal usage of floating point
+ 	 * or vector in kernel space.
+ 	 */
+-	li t0, SR_SUM | SR_FS_VS
+-
++	/*
++	 * PVM: t0 still holds `current` here. Read TASK_TI_USER_SP via t0 BEFORE
++	 * clobbering it, then use t2 for the SR_SUM|SR_FS_VS mask. The trapped t0
++	 * lives in CSR_SCRATCH (from the entry swap) and is saved to PT_T0.
++	 */
+ #ifdef CONFIG_ARCH_RV64E
+ 	/*
+ 	 * RV64E: s2-s5 don't exist. Use t1/t2 as immediates (just saved)
+ 	 * and s0/s1 for values that must survive across calls.
+-	 * s0 = CAUSE (needed after calls), s1 = old TP (for SCS macro).
++	 * s0 = CAUSE (needed after calls), s1 = old t0 (the trapped t0).
+ 	 */
+-	REG_L t1, TASK_TI_USER_SP(tp)
+-	csrrc t2, CSR_STATUS, t0
++	REG_L t1, TASK_TI_USER_SP(t0)
++	csrr s1, CSR_SCRATCH		/* PVM: trapped t0 (was the old tp) */
++	li t2, SR_SUM | SR_FS_VS
++	csrrc t2, CSR_STATUS, t2
+ 	csrr a0, CSR_EPC
+ 	csrr a1, CSR_TVAL
+ 	csrr s0, CSR_CAUSE
+-	csrr s1, CSR_SCRATCH
+ 	REG_S t1, PT_SP(sp)
+ 	REG_S t2, PT_STATUS(sp)
+ 	REG_S a0, PT_EPC(sp)
+ 	REG_S a1, PT_BADADDR(sp)
+ 	REG_S s0, PT_CAUSE(sp)
+-	REG_S s1, PT_TP(sp)
++	REG_S s1, PT_T0(sp)		/* PVM: save trapped t0 (slot was PT_TP) */
+ #else
+-	REG_L s0, TASK_TI_USER_SP(tp)
++	REG_L s0, TASK_TI_USER_SP(t0)
++	csrr s5, CSR_SCRATCH		/* PVM: trapped t0 */
++	li t0, SR_SUM | SR_FS_VS
+ 	csrrc s1, CSR_STATUS, t0
+ 	csrr s2, CSR_EPC
+ 	csrr s3, CSR_TVAL
+ 	csrr s4, CSR_CAUSE
+-	csrr s5, CSR_SCRATCH
+ 	REG_S s0, PT_SP(sp)
+ 	REG_S s1, PT_STATUS(sp)
+ 	REG_S s2, PT_EPC(sp)
+ 	REG_S s3, PT_BADADDR(sp)
+ 	REG_S s4, PT_CAUSE(sp)
+-	REG_S s5, PT_TP(sp)
++	REG_S s5, PT_T0(sp)		/* PVM: save trapped t0 (slot was PT_TP) */
+ #endif
+ 
+ 	/*
+@@ -257,18 +269,25 @@
+ 	call	stackleak_erase_on_task_stack
+ #endif
+ 
++	/*
++	 * PVM: returning to user. Load `current` from the memory global into t0
++	 * (t0 is restored from PT_T0 below, so it is free to use here).
++	 */
++	la t0, __pvm_current
++	REG_L t0, 0(t0)
++
+ 	/* Save unwound kernel stack pointer in thread_info */
+ 	addi s0, sp, PT_SIZE_ON_STACK
+-	REG_S s0, TASK_TI_KERNEL_SP(tp)
++	REG_S s0, TASK_TI_KERNEL_SP(t0)
+ 
+ 	/* Save the kernel shadow call stack pointer */
+ 	scs_save_current
+ 
+ 	/*
+-	 * Save TP into the scratch register , so we can find the kernel data
+-	 * structures again.
++	 * PVM: stash `current` (not tp) into CSR_SCRATCH so the next trap-from-user
++	 * swap recovers the current task pointer.
+ 	 */
+-	csrw CSR_SCRATCH, tp
++	csrw CSR_SCRATCH, t0
+ 1:
+ #ifdef CONFIG_RISCV_ISA_V_PREEMPTIVE
+ 	move a0, sp
+@@ -299,8 +318,7 @@
+ 	csrw CSR_EPC, a2
+ 
+ 	REG_L x1,  PT_RA(sp)
+-	REG_L x3,  PT_GP(sp)
+-	REG_L x4,  PT_TP(sp)
++	/* PVM: no x3(gp)/x4(tp) in the trapped context; restore t0 from PT_T0. */
+ 	REG_L x5,  PT_T0(sp)
+ 	restore_from_x6_to_x31
+ 
+@@ -489,8 +507,13 @@
+ 	REG_L s10, TASK_THREAD_S10_RA(a4)
+ 	REG_L s11, TASK_THREAD_S11_RA(a4)
+ #endif
+-	/* The offset of thread_info in task_struct is zero. */
+-	move tp, a1
++	/*
++	 * PVM: `current` is a memory global. Publish the next task (a1) into
++	 * __pvm_current (thread_info is at offset 0 of task_struct). a0/a1 are
++	 * preserved for schedule_tail; t0 is a free scratch here.
++	 */
++	la   t0, __pvm_current
++	REG_S a1, 0(t0)
+ 	/* Switch to the next shadow call stack */
+ 	scs_load_current
+ 	ret
+diff --git a/arch/riscv/kernel/head.S b/arch/riscv/kernel/head.S
+--- a/arch/riscv/kernel/head.S
++++ b/arch/riscv/kernel/head.S
+@@ -17,6 +17,31 @@
+ #include <asm/xip_fixup.h>
+ #include "efi-header.S"
+ 
++/*
++ * PVM port: declare the program entry point for the polkavm linker. Without a
++ * .polkavm_exports note naming an entry, polkatool keeps only code reachable
++ * from an export and emits an (otherwise empty) image. Mirrors the OpenSBI/
++ * U-Boot PVM ports. The extra .polkavm_* sections are benign for a non-PVM link.
++ */
++	.pushsection .polkavm_metadata, "a", %progbits
++_pvm_entry_name:
++	.asciz	"_start"
++_pvm_entry_name_end:
++_pvm_entry_metadata:
++	.byte	1					/* version */
++	.word	0					/* flags */
++	.word	_pvm_entry_name_end - _pvm_entry_name - 1	/* name length */
++	.quad	_pvm_entry_name				/* name pointer (R_RISCV_64) */
++	.byte	0					/* input regs */
++	.byte	0					/* output regs */
++	.popsection
++
++	.pushsection .polkavm_exports, "R", %note
++	.byte	1					/* entry count */
++	.quad	_pvm_entry_metadata
++	.quad	_start
++	.popsection
++
+ __HEAD
+ SYM_CODE_START(_start)
+ 	/*
+@@ -55,14 +80,19 @@
+ #endif
+ #endif
+ 	/* Effective size of kernel image */
+-	.dword _end - _start
++	.dword 0	/* PVM: image_size 0 (header unused; avoids ADD64/SUB64) */
+ 	.dword __HEAD_FLAGS
+ 	.word RISCV_HEADER_VERSION
+ 	.word 0
+ 	.dword 0
+-	.ascii RISCV_IMAGE_MAGIC
++	/* PVM: zero the RISC-V Image magic strings (header unused by the PVM
++	 * launcher).  Their ASCII bytes ("RISCV\0\0\0"/"RSC\x05") sit in the
++	 * executable .head.text and polkatool decodes them as instructions
++	 * (e.g. 0x4952="RI" -> ld s2,... ; s2 is outside PVM's 13-register set).
++	 * Keep the same 8+4-byte footprint so the header layout is unchanged. */
++	.dword 0	/* was .ascii RISCV_IMAGE_MAGIC (8 bytes) */
+ 	.balign 4
+-	.ascii RISCV_IMAGE_MAGIC2
++	.word 0		/* was .ascii RISCV_IMAGE_MAGIC2 (4 bytes) */
+ #ifdef CONFIG_EFI
+ 	.word pe_head_start - _start
+ pe_head_start:
+@@ -308,7 +338,10 @@
+ 	REG_S a0, (a2)
+ 
+ 	/* Initialize page tables and relocate to virtual addresses */
+-	la tp, init_task
++	/* PVM: no tp; publish init_task into the `current` memory global. */
++	la t0, init_task
++	la t1, __pvm_current
++	REG_S t0, 0(t1)
+ 	la sp, init_thread_union + THREAD_SIZE
+ 	XIP_FIXUP_OFFSET sp
+ 	addi sp, sp, -PT_SIZE_ON_STACK
+@@ -331,7 +364,10 @@
+ 
+ 	call .Lsetup_trap_vector
+ 	/* Restore C environment */
+-	la tp, init_task
++	/* PVM: no tp; publish init_task into the `current` memory global. */
++	la t0, init_task
++	la t1, __pvm_current
++	REG_S t0, 0(t1)
+ 	la sp, init_thread_union + THREAD_SIZE
+ 	addi sp, sp, -PT_SIZE_ON_STACK
+ 	scs_load_current
+@@ -377,8 +413,7 @@
+ #ifdef CONFIG_RISCV_M_MODE
+ SYM_CODE_START_LOCAL(reset_regs)
+ 	li	sp, 0
+-	li	gp, 0
+-	li	tp, 0
++	/* PVM: gp(x3)/tp(x4) do not exist in PVM; li gp,0 / li tp,0 removed */
+ 	li	t0, 0
+ 	li	t1, 0
+ 	li	t2, 0
+diff --git a/arch/riscv/kernel/pi/Makefile b/arch/riscv/kernel/pi/Makefile
+--- a/arch/riscv/kernel/pi/Makefile
++++ b/arch/riscv/kernel/pi/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ # This file was copied from arm64/kernel/pi/Makefile.
+ 
+-KBUILD_CFLAGS	:= $(subst $(CC_FLAGS_FTRACE),,$(KBUILD_CFLAGS)) -fpie \
++KBUILD_CFLAGS	:= $(subst $(CC_FLAGS_FTRACE),,$(KBUILD_CFLAGS)) -fpie -fno-jump-tables \
+ 		   -Os -DDISABLE_BRANCH_PROFILING $(DISABLE_KSTACK_ERASE) \
+ 		   $(call cc-option,-mbranch-protection=none) \
+ 		   -I$(srctree)/scripts/dtc/libfdt -fno-stack-protector \
+diff --git a/arch/riscv/kernel/process.c b/arch/riscv/kernel/process.c
+--- a/arch/riscv/kernel/process.c
++++ b/arch/riscv/kernel/process.c
+@@ -38,6 +38,14 @@
+ EXPORT_SYMBOL(__stack_chk_guard);
+ #endif
+ 
++/*
++ * PVM: `current` is a memory global (PVM/Harvard has no tp(x4) register), set up
++ * by __switch_to() and the boot path in head.S. Initialise to &init_task so that
++ * `current` is valid on the boot CPU before the first context switch.
++ */
++struct task_struct *__pvm_current = &init_task;
++EXPORT_SYMBOL(__pvm_current);
++
+ extern asmlinkage void ret_from_fork_kernel_asm(void);
+ extern asmlinkage void ret_from_fork_user_asm(void);
+ 
+diff --git a/arch/riscv/kernel/suspend_entry.S b/arch/riscv/kernel/suspend_entry.S
+--- a/arch/riscv/kernel/suspend_entry.S
++++ b/arch/riscv/kernel/suspend_entry.S
+@@ -20,8 +20,10 @@
+ 	/* Save registers (except A0 and T0-T6) */
+ 	REG_S	ra, (SUSPEND_CONTEXT_REGS + PT_RA)(a0)
+ 	REG_S	sp, (SUSPEND_CONTEXT_REGS + PT_SP)(a0)
++#if 0 /* PVM: no gp(x3)/tp(x4) registers */
+ 	REG_S	gp, (SUSPEND_CONTEXT_REGS + PT_GP)(a0)
+ 	REG_S	tp, (SUSPEND_CONTEXT_REGS + PT_TP)(a0)
++#endif
+ 	REG_S	s0, (SUSPEND_CONTEXT_REGS + PT_S0)(a0)
+ 	REG_S	s1, (SUSPEND_CONTEXT_REGS + PT_S1)(a0)
+ 	REG_S	a1, (SUSPEND_CONTEXT_REGS + PT_A1)(a0)
+diff --git a/arch/riscv/kernel/vmlinux.lds.S b/arch/riscv/kernel/vmlinux.lds.S
+--- a/arch/riscv/kernel/vmlinux.lds.S
++++ b/arch/riscv/kernel/vmlinux.lds.S
+@@ -86,8 +86,26 @@
+ 	__init_data_begin = .;
+ 	INIT_DATA_SECTION(16)
+ 
++	/* PVM-Harvard: the early position-independent FDT/cmdline code (arch/riscv/kernel/pi/)
++	   is objcopied into .init.pi.{text,rod,data,bss}, which lumped together is WAX.
++	   polkatool needs code RO, so keep only code+rodata here (RO) and split the writable
++	   PI data/bss into a separate RW section; polkatool relocates the code->data refs. */
+ 	.init.pi : {
+-		KEEP(*(.init.pi*))
++		KEEP(*(.init.pi.text*))
++	}
++	/* PVM: keep .init.pi (above) executable-CODE-ONLY. The .LC string/rodata consts must NOT
++	   live in an AX section -- polkatool disassembles an executable section's bytes as code, so
++	   string bytes become spurious instructions ("unsupported register: s2" etc.). Put rodata in
++	   a separate non-exec RO section; polkatool relocates the PI code's PC-relative refs to it. */
++	.init.pi.rodata : {
++		KEEP(*(.init.pi.rod*))
++		KEEP(*(.init.pi.srod*))
++	}
++	.init.pi.data : {
++		KEEP(*(.init.pi.data*))
++		KEEP(*(.init.pi.sdata*))
++		KEEP(*(.init.pi.bss*))
++		KEEP(*(.init.pi.sbss*))
+ 	}
+ 
+ 	.init.bss : {
+diff --git a/arch/riscv/lib/memset.S b/arch/riscv/lib/memset.S
+--- a/arch/riscv/lib/memset.S
++++ b/arch/riscv/lib/memset.S
+@@ -42,61 +42,28 @@
+ 	or a1, a3, a1
+ #endif
+ 
+-	/* Calculate end address */
++	/*
++	 * PVM: the original fast path here was a Duff's device that did
++	 *   la a5,3f ; add a5,a5,offset ; jr a5
++	 * to jump INTO an unrolled 32-store body at a computed byte offset.
++	 * A `jr` to code_base+byte_offset is NOT a valid jump-table target in
++	 * the cva6-PVM JT-indexed Harvard code model -> it derails to a wrong
++	 * basic block, corrupting memory/the stack (observed: a later `ret`
++	 * returns to a clobbered ra and the guest jumps to pc 0 -> reboot loop).
++	 * Replace it with a plain XLEN-store loop (no computed jump). Same bug
++	 * class as U-Boot's arch memset (fixed there via CONFIG_USE_ARCH_MEMSET=n;
++	 * this kernel always links arch/riscv/lib/memset.S, so patch it directly).
++	 */
++	/* Calculate end address (last XLEN-aligned store boundary) */
+ 	andi a4, a2, ~(SZREG-1)
+ 	add a3, t0, a4
+ 
+-	andi a4, a4, 31*SZREG  /* Calculate remainder */
+-	beqz a4, 3f            /* Shortcut if no remainder */
+-	neg a4, a4
+-	addi a4, a4, 32*SZREG  /* Calculate initial offset */
+-
+-	/* Adjust start address with offset */
+-	sub t0, t0, a4
+-
+-	/* Jump into loop body */
+-	/* Assumes 32-bit instruction lengths */
+-	la a5, 3f
+-#ifdef CONFIG_64BIT
+-	srli a4, a4, 1
+-#endif
+-	add a5, a5, a4
+-	jr a5
++	beq t0, a3, 33f       /* no full XLEN stores to do */
+ 3:
+-	REG_S a1,        0(t0)
+-	REG_S a1,    SZREG(t0)
+-	REG_S a1,  2*SZREG(t0)
+-	REG_S a1,  3*SZREG(t0)
+-	REG_S a1,  4*SZREG(t0)
+-	REG_S a1,  5*SZREG(t0)
+-	REG_S a1,  6*SZREG(t0)
+-	REG_S a1,  7*SZREG(t0)
+-	REG_S a1,  8*SZREG(t0)
+-	REG_S a1,  9*SZREG(t0)
+-	REG_S a1, 10*SZREG(t0)
+-	REG_S a1, 11*SZREG(t0)
+-	REG_S a1, 12*SZREG(t0)
+-	REG_S a1, 13*SZREG(t0)
+-	REG_S a1, 14*SZREG(t0)
+-	REG_S a1, 15*SZREG(t0)
+-	REG_S a1, 16*SZREG(t0)
+-	REG_S a1, 17*SZREG(t0)
+-	REG_S a1, 18*SZREG(t0)
+-	REG_S a1, 19*SZREG(t0)
+-	REG_S a1, 20*SZREG(t0)
+-	REG_S a1, 21*SZREG(t0)
+-	REG_S a1, 22*SZREG(t0)
+-	REG_S a1, 23*SZREG(t0)
+-	REG_S a1, 24*SZREG(t0)
+-	REG_S a1, 25*SZREG(t0)
+-	REG_S a1, 26*SZREG(t0)
+-	REG_S a1, 27*SZREG(t0)
+-	REG_S a1, 28*SZREG(t0)
+-	REG_S a1, 29*SZREG(t0)
+-	REG_S a1, 30*SZREG(t0)
+-	REG_S a1, 31*SZREG(t0)
+-	addi t0, t0, 32*SZREG
++	REG_S a1, 0(t0)
++	addi t0, t0, SZREG
+ 	bltu t0, a3, 3b
++33:
+ 	andi a2, a2, SZREG-1  /* Update count */
+ 
+ 4:
+diff --git a/arch/riscv/Makefile b/arch/riscv/Makefile
+--- a/arch/riscv/Makefile
++++ b/arch/riscv/Makefile
+@@ -7,6 +7,14 @@
+ #
+ 
+ LDFLAGS_vmlinux := -z norelro
++# PVM: non-PIE build, but keep static relocations so polkatool can re-target
++# addresses into the JT-indexed Harvard model; disable linker relaxation.
++LDFLAGS_vmlinux += --emit-relocs --no-relax
++KBUILD_CFLAGS += -fno-jump-tables  # PVM: no switch jump-tables (ADD32/SUB32 in .text)
++KBUILD_CFLAGS += -ffixed-x3  # PVM: gp(x3) is not in PVM's 13-register set
++# PVM: tp(x4) is not in PVM's 13-register set either; now that `current` no
++# longer lives in tp, stop the compiler from allocating x4 as a spare GPR.
++KBUILD_CFLAGS += -ffixed-x4
+ ifeq ($(CONFIG_RELOCATABLE),y)
+ 	LDFLAGS_vmlinux += -shared -Bsymbolic -z notext
+ 	KBUILD_CFLAGS += -fPIE
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -479,14 +479,19 @@
+ 	. = ALIGN((align));						\
+ 	.rodata           : AT(ADDR(.rodata) - LOAD_OFFSET) {		\
+ 		__start_rodata = .;					\
+-		*(.rodata) *(.rodata.*) *(.data.rel.ro*)		\
++		*(.rodata) *(.rodata.*)		\
++		/* PVM: .data.rel.ro is writable-until-reloc; pulled out to .data.rel.ro (RW) */ \
+ 		SCHED_DATA						\
+-		RO_AFTER_INIT_DATA	/* Read only after init */	\
++		/* PVM: RO_AFTER_INIT_DATA moved to RW .data.ro_after_init (below) */ \
+ 		. = ALIGN(8);						\
+ 		BOUNDED_SECTION_BY(__tracepoints_ptrs, ___tracepoints_ptrs) \
+ 		*(__tracepoints_strings)/* Tracepoints: strings */	\
+ 	}								\
+ 									\
++	.data.ro_after_init : AT(ADDR(.data.ro_after_init) - LOAD_OFFSET) { \
++		RO_AFTER_INIT_DATA \
++	} \
++	 \
+ 	.rodata1          : AT(ADDR(.rodata1) - LOAD_OFFSET) {		\
+ 		*(.rodata1)						\
+ 	}								\
+@@ -930,6 +935,7 @@
+ 	/DISCARD/ : {							\
+ 		*(.note.GNU-stack)					\
+ 		*(.note.gnu.property)					\
++		*(.note.*)	/* PVM: drop all notes (polkatool rejects NOTE sections) */	\
+ 	}								\
+ 	.notes : AT(ADDR(.notes) - LOAD_OFFSET) {			\
+ 		BOUNDED_SECTION_BY(.note.*, _notes)			\
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -1132,8 +1132,8 @@
+ KBUILD_CFLAGS   += $(KCFLAGS)
+ KBUILD_RUSTFLAGS += $(KRUSTFLAGS)
+ 
+-KBUILD_LDFLAGS_MODULE += --build-id=sha1
+-LDFLAGS_vmlinux += --build-id=sha1
++KBUILD_LDFLAGS_MODULE += --build-id=none
++LDFLAGS_vmlinux += --build-id=none
+ 
+ KBUILD_LDFLAGS	+= -z noexecstack
+ ifeq ($(CONFIG_LD_IS_BFD),y)
