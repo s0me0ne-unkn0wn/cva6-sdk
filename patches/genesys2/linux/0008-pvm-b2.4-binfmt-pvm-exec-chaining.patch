@@ -1,0 +1,96 @@
+PVM-CVA6 B2.4: binfmt_pvm -- exec chaining (window/JT ownership per thread group)
+
+B2.2/B2.3 marked the user-data window busy forever after the first
+data-carrying exec, so a PVM program could never execve() another one.
+Ownership is now per thread group:
+
+- the owner may exec again (its image is replaced -- the data window and
+  the jump-table range [K, K+n) are simply rewritten);
+- a dead owner's claim is reclaimed at the next exec (pid_task() on the
+  recorded tgid; a binfmt has no exit hook);
+- a different live thread group still gets -EBUSY (one such program at a
+  time: the window is not relocatable).
+- the claim happens right before begin_new_exec(), after all file reads.
+
+Applies on top of 0007. Silicon-proven on Genesys2 2026-08-28: /init
+(user_chain.c) prints "B2.4 chain -> " and execve()s /prog2 (user_calls),
+which prints "B2.3 calls: fib(10)=55 cnt=8" -- two GROWs, the second
+program's 28 entries overwrite the first's 10 at K=40808.
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -35,6 +35,8 @@
+ #include <linux/slab.h>
+ #include <linux/fs.h>
+ #include <linux/string.h>
++#include <linux/pid.h>
++#include <linux/rcupdate.h>
+ 
+ #define PVMI_MAGIC		0x504D5649u
+ #define PVMI_HEADER		128
+@@ -77,7 +79,31 @@
+ 	u32 jt_index_base;			/* v3: kernel JT entry count the tokens were numbered from */
+ } __packed;
+ 
+-static bool pvm_uwin_busy;			/* B2.2: the window is owned by a running program */
++/*
++ * B2.4: the window (and the JT range [K, K+n)) belong to ONE thread group at a time. The owner
++ * may exec again (its image is replaced); a dead owner's claim is reclaimed; anyone else gets
++ * -EBUSY. (No exit hook exists for a binfmt, hence the liveness check at the next exec.)
++ */
++static pid_t pvm_uwin_owner;			/* tgid of the program owning the window/JT range, 0 = free */
++
++static bool pvm_uwin_claim(const char *who)
++{
++	if (pvm_uwin_owner && pvm_uwin_owner != task_tgid_nr(current)) {
++		struct task_struct *t;
++
++		rcu_read_lock();
++		t = pid_task(find_vpid(pvm_uwin_owner), PIDTYPE_TGID);
++		rcu_read_unlock();
++		if (t) {
++			pr_err("binfmt_pvm: '%s': user-data window/JT range owned by tgid %d (B2.4: one such program at a time)\n",
++			       who, pvm_uwin_owner);
++			return false;
++		}
++		pr_debug("binfmt_pvm: reclaiming the window from dead tgid %d\n", pvm_uwin_owner);
++	}
++	pvm_uwin_owner = task_tgid_nr(current);
++	return true;
++}
+ 
+ /*
+  * ecalli PVM_HC_GROW: polkatool lowers the `.insn r 0xb` marker + metadata pointer
+@@ -152,11 +178,6 @@
+ 			       PVM_UWIN_LO, PVM_UWIN_HI);
+ 			return -ENOEXEC;
+ 		}
+-		if (pvm_uwin_busy) {
+-			pr_err("binfmt_pvm: '%s': the user-data window is already in use (B2.2: one data program at a time)\n",
+-			       bprm->filename);
+-			return -EBUSY;
+-		}
+ 	}
+ 
+ 	/* B2.3: jump-table entries -> appended after the kernel's K entries */
+@@ -271,6 +292,11 @@
+ 		}
+ 	}
+ 
++	if ((has_data || has_jt) && !pvm_uwin_claim(bprm->filename)) {
++		ret = -EBUSY;
++		goto out;
++	}
++
+ 	ret = begin_new_exec(bprm);
+ 	if (ret)
+ 		goto out;
+@@ -307,7 +333,6 @@
+ 				memcpy((void *)(unsigned long)h.rw_base, rwdata, h.rw_img);
+ 			memset((void *)((unsigned long)h.rw_base + h.rw_img), 0, h.rw_tot - h.rw_img);
+ 		}
+-		pvm_uwin_busy = true;
+ 	}
+ 
+ 	/* 3c. B2.3: the program's jump-table entries after the kernel's K, re-encoded to the
