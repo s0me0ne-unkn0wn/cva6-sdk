@@ -1,0 +1,204 @@
+PVM-CVA6 B2.2: binfmt_pvm -- standalone .pvm programs WITH ro/rw data
+
+B2.1 could only exec code-only programs: PolkaVM code addresses its data
+absolutely (no pc-relative data addressing) and the standard map pins
+ro/rw at 0x10000, where the guest kernel's own ro/rw live. B2.2 gives
+userspace a fixed, reserved data window instead of relocation:
+
+- programs are linked with `polkatool link --memory-base 0x700000` and
+  imaged with `emit-image --memory-base 0x700000` (PVMI v2 header:
+  ro_base/rw_base/mem_base at 0x30/0x34/0x38);
+- the DTS reserves [0x700000, 0x800000) (reserved-memory, no-map) so the
+  kernel never hands those pages out (cva6 scripts/pvm/kernel_unaligned.dts);
+- fs/binfmt_pvm.c accepts PVMI v1|v2; data (ro_tot||rw_tot) requires v2
+  and both ranges inside the window (ro before rw); the ro/rw images are
+  read into buffers before the point of no return and copied into the
+  window after the code append + host GROW, tails zeroed (.bss);
+  mm->start_data/end_data/brk describe the window. One data-carrying
+  process at a time (pvm_uwin_busy) -- the window is not relocatable.
+
+Applies on top of 0005. Silicon-proven on Genesys2 2026-08-28
+(scripts/pvm/b2/user_data.S: .rodata string, .data byte read-modify-
+written, .bss byte read as 0): "B2.2 ro+rw: 37" then exit(0).
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -2,7 +2,8 @@
+ /*
+  * binfmt_pvm: execve() of a standalone PolkaVM hardware image (PVMI) on cva6-pvm.
+  *
+- * B2.1 "code-only" dynamic loader. The CPU executes PolkaVM bytecode from a single
++ * B2.1 "code-only" dynamic loader (+ B2.2 ro/rw data in a reserved window, see PVM_UWIN_*).
++ * The CPU executes PolkaVM bytecode from a single
+  * Harvard code region shared by the kernel and userspace; code is only LSU-writable
+  * in the M3 DRAM demand-fetch mode and the instruction-boundary bitmask is pinned
+  * to the end of the code (bitmask_base = code_base + align16(code_len)). So exec is:
+@@ -45,12 +46,26 @@
+ #define CSR_PVM_CFG1		0xbc1	/* [31:0] code_len, [32] active, [33] resume, [34] dram */
+ #define PVM_HC_GROW		2	/* ecalli id understood by the host launcher */
+ 
++/*
++ * B2.2: the user-data window. PolkaVM code addresses its ro/rw data ABSOLUTELY (no
++ * pc-relative data addressing), so a standalone program's data must land exactly where
++ * polkatool linked it. The guest kernel owns the low addresses (its own ro/rw at 0x10000+),
++ * so programs are linked with `polkatool link --memory-base 0x700000` and the kernel keeps
++ * [0x700000, 0x800000) out of the allocator (DTS reserved-memory). One data-carrying process
++ * at a time in B2.2 (the window is not relocatable); code-only programs are unaffected.
++ */
++#define PVM_UWIN_LO		0x700000UL
++#define PVM_UWIN_HI		0x800000UL
++
+ struct pvmi_hdr {
+ 	u32 magic, version, code_size, bitmask_size;
+ 	u32 ro_img, ro_tot, rw_img, rw_tot;
+ 	u32 jt_size, jt_entry, stack_size, entry_pc;
++	u32 ro_base, rw_base, mem_base;		/* v2: guest addresses the data was linked at */
+ } __packed;
+ 
++static bool pvm_uwin_busy;			/* B2.2: the window is owned by a running program */
++
+ /*
+  * ecalli PVM_HC_GROW: polkatool lowers the `.insn r 0xb` marker + metadata pointer
+  * into `ecalli <index>`; the host sees mcause=ENV_CALL_M with mtval=index and a0.
+@@ -93,22 +108,42 @@
+ 	unsigned long code_base, kern_len, base, new_len;
+ 	unsigned long old_bm, new_bm, kern_bm_bytes, base_bm_byte;
+ 	unsigned long stack_size, stack_base, sp;
+-	u8 *code = NULL, *bm = NULL;
++	u8 *code = NULL, *bm = NULL, *rodata = NULL, *rwdata = NULL;
++	bool has_data;
+ 	loff_t pos;
+ 	int ret;
+ 
+ 	memcpy(&h, bprm->buf, sizeof(h));
+ 	if (h.magic != PVMI_MAGIC)
+ 		return -ENOEXEC;
+-	if (h.version != 1)
++	if (h.version != 1 && h.version != 2)
+ 		return -EINVAL;
+-	if (h.ro_tot || h.rw_tot) {
+-		pr_err("binfmt_pvm: '%s' has data (ro %u rw %u) -- B2.1 is code-only\n",
+-		       bprm->filename, h.ro_tot, h.rw_tot);
+-		return -ENOEXEC;
+-	}
+ 	if (!h.code_size || h.code_size > SZ_1M || h.entry_pc >= h.code_size)
+ 		return -EINVAL;
++	has_data = h.ro_tot || h.rw_tot;
++	if (has_data) {
++		/* B2.2: the data must have been linked into the reserved window (PVMI v2) */
++		if (h.version < 2) {
++			pr_err("binfmt_pvm: '%s' has data but no v2 base fields (relink with --memory-base)\n",
++			       bprm->filename);
++			return -ENOEXEC;
++		}
++		if (h.ro_img > h.ro_tot || h.rw_img > h.rw_tot)
++			return -EINVAL;
++		if ((h.ro_tot && (h.ro_base < PVM_UWIN_LO || (unsigned long)h.ro_base + h.ro_tot > PVM_UWIN_HI)) ||
++		    (h.rw_tot && (h.rw_base < PVM_UWIN_LO || (unsigned long)h.rw_base + h.rw_tot > PVM_UWIN_HI)) ||
++		    (h.ro_tot && h.rw_tot && h.rw_base < h.ro_base + h.ro_tot)) {
++			pr_err("binfmt_pvm: '%s' data ro %x+%u rw %x+%u outside the user window [%lx,%lx)\n",
++			       bprm->filename, h.ro_base, h.ro_tot, h.rw_base, h.rw_tot,
++			       PVM_UWIN_LO, PVM_UWIN_HI);
++			return -ENOEXEC;
++		}
++		if (pvm_uwin_busy) {
++			pr_err("binfmt_pvm: '%s': the user-data window is already in use (B2.2: one data program at a time)\n",
++			       bprm->filename);
++			return -EBUSY;
++		}
++	}
+ 
+ 	/* the code region + the live kernel code_len come from the PVM CSRs */
+ 	code_base = csr_read(CSR_PVM_CFG0) >> 32;
+@@ -147,6 +182,36 @@
+ 		ret = ret < 0 ? ret : -EIO;
+ 		goto out;
+ 	}
++	if (has_data) {
++		/* PVMI layout: header, code, bitmask, ro image, rw image, jt -- each 16-aligned */
++		pos = PVMI_HEADER + ALIGN(h.code_size, PVMI_ALIGN) + ALIGN(h.bitmask_size, PVMI_ALIGN);
++		if (h.ro_img) {
++			rodata = kmalloc(h.ro_img, GFP_KERNEL);
++			if (!rodata) {
++				ret = -ENOMEM;
++				goto out;
++			}
++			ret = kernel_read(bprm->file, rodata, h.ro_img, &pos);
++			if (ret != h.ro_img) {
++				ret = ret < 0 ? ret : -EIO;
++				goto out;
++			}
++		}
++		pos = PVMI_HEADER + ALIGN(h.code_size, PVMI_ALIGN) + ALIGN(h.bitmask_size, PVMI_ALIGN) +
++		      ALIGN(h.ro_img, PVMI_ALIGN);
++		if (h.rw_img) {
++			rwdata = kmalloc(h.rw_img, GFP_KERNEL);
++			if (!rwdata) {
++				ret = -ENOMEM;
++				goto out;
++			}
++			ret = kernel_read(bprm->file, rwdata, h.rw_img, &pos);
++			if (ret != h.rw_img) {
++				ret = ret < 0 ? ret : -EIO;
++				goto out;
++			}
++		}
++	}
+ 
+ 	ret = begin_new_exec(bprm);
+ 	if (ret)
+@@ -171,6 +236,22 @@
+ 	pvm_host_grow(new_len);
+ 	pr_debug("binfmt_pvm: host grew code_len, back in the guest\n");
+ 
++	/* 3b. B2.2: the ro/rw images into the reserved window (identity-mapped, via the
++	 *     CSR_PVM_RAM aperture -> DRAM 0x80700000+); zero the tails (ro pad, .bss). */
++	if (has_data) {
++		if (h.ro_tot) {
++			if (h.ro_img)
++				memcpy((void *)(unsigned long)h.ro_base, rodata, h.ro_img);
++			memset((void *)((unsigned long)h.ro_base + h.ro_img), 0, h.ro_tot - h.ro_img);
++		}
++		if (h.rw_tot) {
++			if (h.rw_img)
++				memcpy((void *)(unsigned long)h.rw_base, rwdata, h.rw_img);
++			memset((void *)((unsigned long)h.rw_base + h.rw_img), 0, h.rw_tot - h.rw_img);
++		}
++		pvm_uwin_busy = true;
++	}
++
+ 	/* 4. U-mode stack + start */
+ 	stack_size = PAGE_ALIGN(h.stack_size ?: PVM_DEFAULT_STACK);
+ 	stack_base = vm_mmap(NULL, 0, stack_size, PROT_READ | PROT_WRITE,
+@@ -183,18 +264,26 @@
+ 	current->mm->start_stack = sp;
+ 	current->mm->start_code  = code_base + base;
+ 	current->mm->end_code    = code_base + new_len;
+-	current->mm->start_data  = stack_base;
+-	current->mm->start_brk   = stack_base;
++	if (has_data) {
++		current->mm->start_data = h.ro_tot ? h.ro_base : h.rw_base;
++		current->mm->end_data   = h.rw_tot ? h.rw_base + h.rw_tot : h.ro_base + h.ro_tot;
++		current->mm->start_brk  = current->mm->end_data;
++	} else {
++		current->mm->start_data = stack_base;
++		current->mm->start_brk  = stack_base;
++	}
+ 
+ 	finalize_exec(bprm);
+-	pr_info("binfmt_pvm: exec '%s' -> code @%lx+%u (BASE %lx, code_len %lu->%lu), entry PVM-pc 0x%lx sp 0x%lx\n",
++	pr_info("binfmt_pvm: exec '%s' -> code @%lx+%u (BASE %lx, code_len %lu->%lu), data ro %x+%u rw %x+%u, entry PVM-pc 0x%lx sp 0x%lx\n",
+ 		bprm->filename, code_base, h.code_size, base, kern_len, new_len,
+-		base + h.entry_pc, sp);
++		h.ro_base, h.ro_tot, h.rw_base, h.rw_tot, base + h.entry_pc, sp);
+ 	start_thread(regs, base + h.entry_pc, sp);
+ 	ret = 0;
+ out:
+ 	kfree(code);
+ 	kfree(bm);
++	kfree(rodata);
++	kfree(rwdata);
+ 	return ret;
+ }
+ 
