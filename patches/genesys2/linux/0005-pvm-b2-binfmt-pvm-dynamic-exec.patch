@@ -1,0 +1,263 @@
+PVM-CVA6 B2.1: binfmt_pvm -- execve() of a standalone .pvm program at runtime
+
+B1 could only run userspace that was pre-linked into the kernel image
+(PolkaVM-Harvard: code and its instruction-boundary bitmask are not in
+the guest's data address space). B2.1 lifts that for code-only programs:
+
+- fs/binfmt_pvm.c: a binfmt for PVMI images (polkatool emit-image; 128-byte
+  header: magic "PVMI", code_size, bitmask_size, ro/rw totals (must be 0
+  for B2.1 = code-only), jt, stack, entry_pc). On execve() it
+    1. appends the program's code to the guest code region at
+       BASE = align16(align16(kern_len) + kern_bitmask_bytes + 16) -- i.e.
+       BEHIND the live kernel bitmask (never touch the bitmask the fetcher
+       is executing from), and rebuilds the whole bitmask behind the new
+       code: kernel bits (memcpy, not memmove), a zero hole for the gap,
+       the program's bits, a 16-byte guard;
+    2. asks the M-mode host launcher to grow CFG1.code_len via ecalli #2
+       ("pvm_grow", new code_len in a0; the guest cannot csrw CFG1 itself:
+       0xBC1 is not in the pvm_decoder csr_fence set). The host resumes
+       the guest at the post-ecalli pc with the new code_len => the HW
+       bitmask_base = code_base + align16(code_len) now points at the copy;
+    3. maps an anonymous NOMMU stack and start_thread()s into
+       BASE + entry_pc in U-mode. Syscalls are the B1 ecalli ABI.
+  The code region is addressed via the guest's pass-through window
+  (>= 0x80000000 identity), so the kernel writes DRAM directly (the M3
+  demand-fetch reads it back through dcache port 0).
+- fs/Makefile: obj-y += binfmt_pvm.o (after binfmt_pvm_manifest.o).
+
+Host-side counterpart: cva6 verif/tests/custom/pvm_run/loader_kernel.S
+host_trap GROW branch (reads PVM a0 from HW x8 -- pvm_decoder maps PVM rN
+-> x(N+1) -- and keeps the resume path CSR/ALU/store-only). Build recipe:
+cva6 scripts/pvm/b2/build_b2.sh with CONFIG_INITRAMFS_SOURCE pointing at
+scripts/pvm/b2/initramfs_spec.txt (/init = user_hello.pvmi, "B2!\n").
+
+Applies on top of 0004. Silicon-proven on Genesys2 2026-08-27 (b2v9/v10/
+v11): `binfmt_pvm: exec '/init' -> ... entry PVM-pc 0x1f3690` -> "B2!" ->
+"Attempted to kill init! exitcode=0x00000000".
+
+diff --git a/fs/Makefile b/fs/Makefile
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -40,6 +40,7 @@
+ obj-$(CONFIG_BINFMT_ELF_FDPIC)	+= binfmt_elf_fdpic.o
+ obj-$(CONFIG_BINFMT_FLAT)	+= binfmt_flat.o
+ obj-y				+= binfmt_pvm_manifest.o
++obj-y				+= binfmt_pvm.o
+ 
+ obj-$(CONFIG_FS_STACK)		+= backing-file.o
+ obj-$(CONFIG_FS_MBCACHE)	+= mbcache.o
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- /dev/null
++++ b/fs/binfmt_pvm.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * binfmt_pvm: execve() of a standalone PolkaVM hardware image (PVMI) on cva6-pvm.
++ *
++ * B2.1 "code-only" dynamic loader. The CPU executes PolkaVM bytecode from a single
++ * Harvard code region shared by the kernel and userspace; code is only LSU-writable
++ * in the M3 DRAM demand-fetch mode and the instruction-boundary bitmask is pinned
++ * to the end of the code (bitmask_base = code_base + align16(code_len)). So exec is:
++ *
++ *   1. append the program's code at BASE = align16(kernel code_len) in the code
++ *      region (PVM jumps/branches are pc-relative -> no code relocation);
++ *   2. rebuild the bitmask at its NEW pinned base: move the kernel's bits, zero the
++ *      gap, append the program's bits at BASE/8, zero a guard tail;
++ *   3. ask the HOST launcher (ecalli PVM_HC_GROW, new code_len in a0) to grow
++ *      CFG1.code_len -- the guest cannot csrw CFG1 itself (not a csr_fence CSR: its
++ *      commit-flush derails fetch);
++ *   4. start_thread(BASE + entry_pc) in U-mode on an anonymous NOMMU stack.
++ *
++ * Image format = polkatool emit-image (128-byte header, LE u32 fields, then
++ * ALIGN-16-padded code, bitmask, ro, rw, jt). Code-only images (ro/rw = 0) are
++ * accepted; the jump table is ignored (no djump in the supported subset).
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/binfmts.h>
++#include <linux/mman.h>
++#include <linux/mm.h>
++#include <linux/personality.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/task_stack.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/fs.h>
++#include <linux/string.h>
++
++#define PVMI_MAGIC		0x504D5649u
++#define PVMI_HEADER		128
++#define PVMI_ALIGN		16
++#define PVM_DEFAULT_STACK	SZ_64K
++#define PVM_BM_GUARD		16	/* zeroed bitmask tail: the skip walker reads ahead */
++
++#define CSR_PVM_CFG0		0xbc0	/* [31:0] entry_pc, [63:32] code_base */
++#define CSR_PVM_CFG1		0xbc1	/* [31:0] code_len, [32] active, [33] resume, [34] dram */
++#define PVM_HC_GROW		2	/* ecalli id understood by the host launcher */
++
++struct pvmi_hdr {
++	u32 magic, version, code_size, bitmask_size;
++	u32 ro_img, ro_tot, rw_img, rw_tot;
++	u32 jt_size, jt_entry, stack_size, entry_pc;
++} __packed;
++
++/*
++ * ecalli PVM_HC_GROW: polkatool lowers the `.insn r 0xb` marker + metadata pointer
++ * into `ecalli <index>`; the host sees mcause=ENV_CALL_M with mtval=index and a0.
++ */
++asm(
++"	.pushsection .polkavm_metadata, \"a\", %progbits\n"
++"pvm_grow_sym:\n"
++"	.asciz \"pvm_grow\"\n"
++"pvm_grow_sym_end:\n"
++"	.globl pvm_grow_md\n"
++"pvm_grow_md:\n"
++"	.byte 2\n"					/* version */
++"	.word 0\n"					/* flags */
++"	.word pvm_grow_sym_end - pvm_grow_sym - 1\n"	/* symbol_length */
++"	.quad pvm_grow_sym\n"				/* symbol ptr */
++"	.byte 1\n"					/* input_regs  = a0 */
++"	.byte 1\n"					/* output_regs = a0 */
++"	.byte 1\n"					/* has_index */
++"	.word 2\n"					/* index 2 -> ecalli 2 = PVM_HC_GROW */
++"	.popsection\n"
++);
++
++#define PVM_CLOBBERS "ra", "t0", "t1", "t2", "a1", "a2", "a3", "a4", "a5", "memory"
++static void pvm_host_grow(unsigned long new_code_len)
++{
++	register unsigned long a0 asm("a0") = new_code_len;
++
++	/* a0 is the only register that survives a PVM host-call round trip.
++	 * (HW note: pvm_decoder maps PVM rN -> x(N+1), so the host reads this a0 from x8.) */
++	asm volatile(".insn r 0xb, 0, 0, zero, zero, zero\n\t.quad pvm_grow_md\n"
++		     : "+r"(a0)
++		     :
++		     : PVM_CLOBBERS);
++}
++
++static int load_pvm_binary(struct linux_binprm *bprm)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct pvmi_hdr h;
++	unsigned long code_base, kern_len, base, new_len;
++	unsigned long old_bm, new_bm, kern_bm_bytes, base_bm_byte;
++	unsigned long stack_size, stack_base, sp;
++	u8 *code = NULL, *bm = NULL;
++	loff_t pos;
++	int ret;
++
++	memcpy(&h, bprm->buf, sizeof(h));
++	if (h.magic != PVMI_MAGIC)
++		return -ENOEXEC;
++	if (h.version != 1)
++		return -EINVAL;
++	if (h.ro_tot || h.rw_tot) {
++		pr_err("binfmt_pvm: '%s' has data (ro %u rw %u) -- B2.1 is code-only\n",
++		       bprm->filename, h.ro_tot, h.rw_tot);
++		return -ENOEXEC;
++	}
++	if (!h.code_size || h.code_size > SZ_1M || h.entry_pc >= h.code_size)
++		return -EINVAL;
++
++	/* the code region + the live kernel code_len come from the PVM CSRs */
++	code_base = csr_read(CSR_PVM_CFG0) >> 32;
++	kern_len  = csr_read(CSR_PVM_CFG1) & 0xffffffffUL;
++	/*
++	 * Layout: the kernel's LIVE bitmask sits at old_bm = align16(kern_len) and is being
++	 * used by the fetcher right now. Nothing may overwrite it before the host's CFG1 grow
++	 * atomically moves bitmask_base. So the program goes BEHIND the old bitmask (a hole
++	 * of TRAP bytes in between, never executed), and the new bitmask lands behind the
++	 * program -- all three regions disjoint. (A first version appended the code AT
++	 * old_bm and memmove'd the bitmask forward by 48B: the kernel decoded itself against
++	 * a half-shifted bitmask and hung mid-copy.)
++	 */
++	old_bm        = code_base + ALIGN(kern_len, PVMI_ALIGN);
++	kern_bm_bytes = (kern_len + 7) / 8;
++	base          = ALIGN(ALIGN(kern_len, PVMI_ALIGN) + kern_bm_bytes + PVM_BM_GUARD, PVMI_ALIGN);
++	new_len       = base + h.code_size;
++	new_bm        = code_base + ALIGN(new_len, PVMI_ALIGN);
++	base_bm_byte  = base / 8;
++
++	code = kmalloc(h.code_size, GFP_KERNEL);
++	bm   = kmalloc(h.bitmask_size, GFP_KERNEL);
++	if (!code || !bm) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	pos = PVMI_HEADER;
++	ret = kernel_read(bprm->file, code, h.code_size, &pos);
++	if (ret != h.code_size) {
++		ret = ret < 0 ? ret : -EIO;
++		goto out;
++	}
++	pos = PVMI_HEADER + ALIGN(h.code_size, PVMI_ALIGN);
++	ret = kernel_read(bprm->file, bm, h.bitmask_size, &pos);
++	if (ret != h.bitmask_size) {
++		ret = ret < 0 ? ret : -EIO;
++		goto out;
++	}
++
++	ret = begin_new_exec(bprm);
++	if (ret)
++		goto out;
++
++	/* point of no return */
++	set_personality(PER_LINUX);
++	setup_new_exec(bprm);
++
++	/* 1. the program's code, behind the old bitmask (nothing live is touched) */
++	memcpy((void *)(code_base + base), code, h.code_size);
++	/* 2. the new bitmask, behind the program: kernel bits, zeroed hole, user bits, guard */
++	memcpy((void *)new_bm, (void *)old_bm, kern_bm_bytes);
++	memset((void *)(new_bm + kern_bm_bytes), 0, base_bm_byte - kern_bm_bytes);
++	memcpy((void *)(new_bm + base_bm_byte), bm, h.bitmask_size);
++	memset((void *)(new_bm + base_bm_byte + h.bitmask_size), 0, PVM_BM_GUARD);
++	pr_debug("binfmt_pvm: '%s' appended: code @%lx+%u, bitmask %lx->%lx (+%lu kern, +%u user), asking host to grow code_len %lu->%lu\n",
++		bprm->filename, code_base + base, h.code_size, old_bm, new_bm,
++		kern_bm_bytes, h.bitmask_size, kern_len, new_len);
++
++	/* 3. the host grows CFG1.code_len (flushes fetch, re-enters at our next pc) */
++	pvm_host_grow(new_len);
++	pr_debug("binfmt_pvm: host grew code_len, back in the guest\n");
++
++	/* 4. U-mode stack + start */
++	stack_size = PAGE_ALIGN(h.stack_size ?: PVM_DEFAULT_STACK);
++	stack_base = vm_mmap(NULL, 0, stack_size, PROT_READ | PROT_WRITE,
++			     MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	if (IS_ERR_VALUE(stack_base)) {
++		ret = (int)stack_base;
++		goto out;
++	}
++	sp = (stack_base + stack_size - 64) & ~15UL;
++	current->mm->start_stack = sp;
++	current->mm->start_code  = code_base + base;
++	current->mm->end_code    = code_base + new_len;
++	current->mm->start_data  = stack_base;
++	current->mm->start_brk   = stack_base;
++
++	finalize_exec(bprm);
++	pr_info("binfmt_pvm: exec '%s' -> code @%lx+%u (BASE %lx, code_len %lu->%lu), entry PVM-pc 0x%lx sp 0x%lx\n",
++		bprm->filename, code_base, h.code_size, base, kern_len, new_len,
++		base + h.entry_pc, sp);
++	start_thread(regs, base + h.entry_pc, sp);
++	ret = 0;
++out:
++	kfree(code);
++	kfree(bm);
++	return ret;
++}
++
++static struct linux_binfmt pvm_format = {
++	.module		= THIS_MODULE,
++	.load_binary	= load_pvm_binary,
++};
++
++static int __init init_pvm_binfmt(void)
++{
++	register_binfmt(&pvm_format);
++	return 0;
++}
++core_initcall(init_pvm_binfmt);
