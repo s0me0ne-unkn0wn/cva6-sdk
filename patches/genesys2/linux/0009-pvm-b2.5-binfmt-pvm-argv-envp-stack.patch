@@ -1,0 +1,123 @@
+PVM-CVA6 B2.5: binfmt_pvm -- argc/argv/envp on the initial stack
+
+Programs started with sp = an empty stack so far. Now the classic Linux
+initial stack is built, exactly like binfmt_flat without
+ARGVP_ENVP_ON_STACK: transfer_args_to_stack() copies the argv/envp
+strings to the top of the (enlarged) anonymous stack, pvm_create_tables()
+lays argc, argv[], NULL, envp[], NULL below them, 16-byte aligned, and
+start_thread() gets sp -> argc; mm->arg_start/arg_end/env_start/env_end
+are set. The userspace start code (cva6 scripts/pvm/b2/start_user.S)
+does a0 = argc, a1 = &argv[0] before calling main.
+
+Applies on top of 0008. Silicon-proven on Genesys2 2026-08-28: /init
+(argc 1, envc 2) execve()s /prog2 with argv {"/prog2","hello-argv"},
+envp {"B25=yes"} -> "B2.5 argv: argc=2 argv1=hello-argv env0=B25=yes".
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -2,7 +2,8 @@
+ /*
+  * binfmt_pvm: execve() of a standalone PolkaVM hardware image (PVMI) on cva6-pvm.
+  *
+- * B2.1 "code-only" dynamic loader (+ B2.2 ro/rw data in a reserved window, see PVM_UWIN_*).
++ * B2.1 "code-only" dynamic loader (+ B2.2 ro/rw data in a reserved window, see PVM_UWIN_*,
++ * + B2.3 shared jump table, + B2.4 exec chaining, + B2.5 argc/argv/envp on the stack).
+  * The CPU executes PolkaVM bytecode from a single
+  * Harvard code region shared by the kernel and userspace; code is only LSU-writable
+  * in the M3 DRAM demand-fetch mode and the instruction-boundary bitmask is pinned
+@@ -140,6 +141,53 @@
+ 		     : PVM_CLOBBERS);
+ }
+ 
++/*
++ * B2.5: the classic Linux initial stack -- transfer_args_to_stack() has copied the argv/envp
++ * strings to the top of the new stack; lay argc, argv[], NULL, envp[], NULL below them (16-byte
++ * aligned, sp -> argc), exactly like binfmt_flat without ARGVP_ENVP_ON_STACK. start_user.S then
++ * does a0 = argc, a1 = &argv[0] before calling main. NOMMU: user addresses are kernel addresses.
++ */
++static int pvm_create_tables(struct linux_binprm *bprm, unsigned long arg_start)
++{
++	char __user *p = (char __user *)arg_start;
++	unsigned long __user *sp;
++	long i, len;
++
++	sp = (unsigned long __user *)current->mm->start_stack;
++	sp -= bprm->envc + 1;
++	sp -= bprm->argc + 1;
++	sp -= 1;					/* argc */
++	current->mm->start_stack = (unsigned long)sp & ~15UL;
++	sp = (unsigned long __user *)current->mm->start_stack;
++
++	if (put_user((unsigned long)bprm->argc, sp++))
++		return -EFAULT;
++	current->mm->arg_start = (unsigned long)p;
++	for (i = bprm->argc; i > 0; i--) {
++		if (put_user((unsigned long)p, sp++))
++			return -EFAULT;
++		len = strnlen_user(p, MAX_ARG_STRLEN);
++		if (!len || len > MAX_ARG_STRLEN)
++			return -EINVAL;
++		p += len;
++	}
++	if (put_user(0, sp++))
++		return -EFAULT;
++	current->mm->arg_end = current->mm->env_start = (unsigned long)p;
++	for (i = bprm->envc; i > 0; i--) {
++		if (put_user((unsigned long)p, sp++))
++			return -EFAULT;
++		len = strnlen_user(p, MAX_ARG_STRLEN);
++		if (!len || len > MAX_ARG_STRLEN)
++			return -EINVAL;
++		p += len;
++	}
++	if (put_user(0, sp++))
++		return -EFAULT;
++	current->mm->env_end = (unsigned long)p;
++	return 0;
++}
++
+ static int load_pvm_binary(struct linux_binprm *bprm)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+@@ -353,16 +401,23 @@
+ 		}
+ 	}
+ 
+-	/* 4. U-mode stack + start */
+-	stack_size = PAGE_ALIGN(h.stack_size ?: PVM_DEFAULT_STACK);
++	/* 4. U-mode stack: program stack + the argv/envp strings + the pointer tables (B2.5) */
++	stack_size = PAGE_ALIGN((h.stack_size ?: PVM_DEFAULT_STACK) +
++				(MAX_ARG_PAGES * PAGE_SIZE - bprm->p) +
++				(bprm->argc + bprm->envc + 4) * sizeof(unsigned long) + 64);
+ 	stack_base = vm_mmap(NULL, 0, stack_size, PROT_READ | PROT_WRITE,
+ 			     MAP_PRIVATE | MAP_ANONYMOUS, 0);
+ 	if (IS_ERR_VALUE(stack_base)) {
+ 		ret = (int)stack_base;
+ 		goto out;
+ 	}
+-	sp = (stack_base + stack_size - 64) & ~15UL;
+-	current->mm->start_stack = sp;
++	current->mm->start_stack = stack_base + stack_size;
++	ret = transfer_args_to_stack(bprm, &current->mm->start_stack);
++	if (!ret)
++		ret = pvm_create_tables(bprm, current->mm->start_stack);
++	if (ret)
++		goto out;
++	sp = current->mm->start_stack;				/* -> argc */
+ 	current->mm->start_code  = code_base + base;
+ 	current->mm->end_code    = code_base + new_len;
+ 	if (has_data) {
+@@ -375,9 +430,10 @@
+ 	}
+ 
+ 	finalize_exec(bprm);
+-	pr_info("binfmt_pvm: exec '%s' -> code @%lx+%u (BASE %lx, code_len %lu->%lu), data ro %x+%u rw %x+%u, jt +%lu@%lu, entry PVM-pc 0x%lx sp 0x%lx\n",
++	pr_info("binfmt_pvm: exec '%s' -> code @%lx+%u (BASE %lx, code_len %lu->%lu), data ro %x+%u rw %x+%u, jt +%lu@%lu, argc %d envc %d, entry PVM-pc 0x%lx sp 0x%lx\n",
+ 		bprm->filename, code_base, h.code_size, base, kern_len, new_len,
+-		h.ro_base, h.ro_tot, h.rw_base, h.rw_tot, jt_n, jt_k, base + h.entry_pc, sp);
++		h.ro_base, h.ro_tot, h.rw_base, h.rw_tot, jt_n, jt_k, bprm->argc, bprm->envc,
++		base + h.entry_pc, sp);
+ 	start_thread(regs, base + h.entry_pc, sp);
+ 	ret = 0;
+ out:
