@@ -1,0 +1,47 @@
+PVM-CVA6 B2.6: binfmt_pvm -- a brk heap in the reserved window's tail
+
+The NOMMU sys_brk just moves a pointer inside [mm->start_brk,
+mm->context.end_brk] with no allocation -- and the reserved user-data
+window is memory the process already owns. So the heap is simply the
+window tail behind .data/.bss: start_brk = brk = align16(end_data),
+context.end_brk = 0x800000. Code-only programs get an empty range
+(brk refuses everything).
+
+Applies on top of 0009. Silicon-proven on Genesys2 2026-08-31
+(cva6 scripts/pvm/b2/user_heap.c: brk(0), +8 KiB, a pattern written and
+read back across the region, a grow past the window refused, shrink):
+"B2.6 heap: base=0x00720060 grow=ok rw=ok deny=ok shrink=ok".
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -3,7 +3,8 @@
+  * binfmt_pvm: execve() of a standalone PolkaVM hardware image (PVMI) on cva6-pvm.
+  *
+  * B2.1 "code-only" dynamic loader (+ B2.2 ro/rw data in a reserved window, see PVM_UWIN_*,
+- * + B2.3 shared jump table, + B2.4 exec chaining, + B2.5 argc/argv/envp on the stack).
++ * + B2.3 shared jump table, + B2.4 exec chaining, + B2.5 argc/argv/envp on the stack,
++ * + B2.6 heap: brk moves through the window tail behind the data, see mm->context.end_brk).
+  * The CPU executes PolkaVM bytecode from a single
+  * Harvard code region shared by the kernel and userspace; code is only LSU-writable
+  * in the M3 DRAM demand-fetch mode and the instruction-boundary bitmask is pinned
+@@ -423,10 +424,18 @@
+ 	if (has_data) {
+ 		current->mm->start_data = h.ro_tot ? h.ro_base : h.rw_base;
+ 		current->mm->end_data   = h.rw_tot ? h.rw_base + h.rw_tot : h.ro_base + h.ro_tot;
+-		current->mm->start_brk  = current->mm->end_data;
++		/* B2.6: the heap is the tail of the reserved window, right behind the data.
++		 * The NOMMU sys_brk just moves a pointer inside [start_brk, context.end_brk]
++		 * (no allocation) -- and the window is already reserved memory the process
++		 * owns, so that IS the heap. Code-only programs get an empty range. */
++		current->mm->start_brk  = ALIGN(current->mm->end_data, 16);
++		current->mm->brk        = current->mm->start_brk;
++		current->mm->context.end_brk = PVM_UWIN_HI;
+ 	} else {
+ 		current->mm->start_data = stack_base;
+ 		current->mm->start_brk  = stack_base;
++		current->mm->brk        = stack_base;
++		current->mm->context.end_brk = stack_base;
+ 	}
+ 
+ 	finalize_exec(bprm);
