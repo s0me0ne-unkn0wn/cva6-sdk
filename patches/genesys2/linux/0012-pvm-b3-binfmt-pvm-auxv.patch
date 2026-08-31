@@ -1,0 +1,57 @@
+PVM-CVA6 B3: binfmt_pvm -- a minimal auxv for a real libc (musl)
+
+musl's __init_libc scans past the envp NULL for the auxv and needs at
+least AT_PAGESZ (libc.page_size); the ids keep libc.secure sane. Reserve
+12 more stack slots in pvm_create_tables and emit AT_PAGESZ, AT_UID,
+AT_EUID, AT_GID, AT_EGID and AT_NULL right after the envp terminator.
+
+Applies on top of 0011. Silicon-proven on Genesys2 2026-09-01: a static
+musl-1.2.5 (ported to rv64e/lp64e/PVM, see cva6 scripts/pvm/b3) runs
+printf/getuid ('B3 musl: hello from printf!'), and a musl busybox 1.37
+runs uname/echo and a standalone hush from a vfork+execv launcher.
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -5,7 +5,8 @@
+  * B2.1 "code-only" dynamic loader (+ B2.2 ro/rw data in a reserved window, see PVM_UWIN_*,
+  * + B2.3 shared jump table, + B2.4 exec chaining, + B2.5 argc/argv/envp on the stack,
+  * + B2.6 heap: brk moves through the slot tail behind the data (mm->context.end_brk),
+- * + B2.7 slots: several data programs at once, 4 x 256 KiB slots + per-slot JT ranges).
++ * + B2.7 slots: several data programs at once, 4 x 256 KiB slots + per-slot JT ranges,
++ * + B3 auxv: a minimal AT_PAGESZ/ids auxv after envp for a real libc (musl)).
+  * The CPU executes PolkaVM bytecode from a single
+  * Harvard code region shared by the kernel and userspace; code is only LSU-writable
+  * in the M3 DRAM demand-fetch mode and the instruction-boundary bitmask is pinned
+@@ -39,6 +40,7 @@
+ #include <linux/fs.h>
+ #include <linux/string.h>
+ #include <linux/pid.h>
++#include <linux/auxvec.h>
+ #include <linux/rcupdate.h>
+ 
+ #define PVMI_MAGIC		0x504D5649u
+@@ -184,6 +186,7 @@
+ 	long i, len;
+ 
+ 	sp = (unsigned long __user *)current->mm->start_stack;
++	sp -= 12;					/* B3: the auxv (6 id/value pairs incl. AT_NULL) */
+ 	sp -= bprm->envc + 1;
+ 	sp -= bprm->argc + 1;
+ 	sp -= 1;					/* argc */
+@@ -215,6 +218,15 @@
+ 	if (put_user(0, sp++))
+ 		return -EFAULT;
+ 	current->mm->env_end = (unsigned long)p;
++	/* B3: a minimal auxv right after the envp NULL -- a real libc (musl) scans for it
++	 * and needs at least AT_PAGESZ; the ids/uids keep libc.secure sane. */
++	if (put_user((unsigned long)AT_PAGESZ, sp++) || put_user((unsigned long)PAGE_SIZE, sp++) ||
++	    put_user((unsigned long)AT_UID,    sp++) || put_user(0UL, sp++) ||
++	    put_user((unsigned long)AT_EUID,   sp++) || put_user(0UL, sp++) ||
++	    put_user((unsigned long)AT_GID,    sp++) || put_user(0UL, sp++) ||
++	    put_user((unsigned long)AT_EGID,   sp++) || put_user(0UL, sp++) ||
++	    put_user((unsigned long)AT_NULL,   sp++) || put_user(0UL, sp++))
++		return -EFAULT;
+ 	return 0;
+ }
+ 
