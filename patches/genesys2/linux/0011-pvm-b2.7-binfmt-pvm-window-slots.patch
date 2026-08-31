@@ -1,0 +1,205 @@
+PVM-CVA6 B2.7: binfmt_pvm -- window slots (several data programs at once)
+
+B2.2..B2.6 allowed one data-carrying program at a time (a single reserved
+window + one jump-table range). B2.7 splits the window into four fixed
+256 KiB slots (mem_base = 0x700000 + i*0x40000, the base a program is
+linked at with polkatool --memory-base) and tracks a small owner table:
+each live thread group holds one slot plus its jump-table entry range
+[jt_index_base, jt_index_base+n). The owner may re-exec (its slot is
+replaced), a dead owner is reclaimed lazily (no binfmt exit hook), an
+overlap with a live owner is -EBUSY, no free slot is -ENOSPC. The heap
+(B2.6) is clipped to the owning slot; the JT entries are appended at the
+program's own jt_index_base (>= K), so several programs' ranges pack
+after the kernel's.
+
+The host-side tooling (cva6 scripts/pvm/b2/build_b23.sh) hands program i
+slot i and the next free --jt-index-base.
+
+Applies on top of 0010. Silicon on Genesys2 2026-08-31: /init (slot 0)
+vfork+execve /prog2 (slot 1, its own JT range); both run, /init's .data
+canary survives -- "B2.7 spawn: parent start" / the child's line /
+"B2.7 spawn: child done, data intact".
+
+KNOWN ISSUE (not a B2.7 regression): a GROW ecalli very occasionally
+(~1 in 10 boots, seen once as b27v1) is misrouted to the guest mtvec
+instead of CSR_PVM_VEC -> "Oops - environment call from M-mode". This is
+a latent async-IRQ (CFG2[38]) vs host-call classification race in the
+core that B2.1..B2.6 share (B2.7 just doubles the GROW count per boot).
+Under investigation with the ILA (scripts/pvm/ila_deadlock.sh armrace).
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -4,7 +4,8 @@
+  *
+  * B2.1 "code-only" dynamic loader (+ B2.2 ro/rw data in a reserved window, see PVM_UWIN_*,
+  * + B2.3 shared jump table, + B2.4 exec chaining, + B2.5 argc/argv/envp on the stack,
+- * + B2.6 heap: brk moves through the window tail behind the data, see mm->context.end_brk).
++ * + B2.6 heap: brk moves through the slot tail behind the data (mm->context.end_brk),
++ * + B2.7 slots: several data programs at once, 4 x 256 KiB slots + per-slot JT ranges).
+  * The CPU executes PolkaVM bytecode from a single
+  * Harvard code region shared by the kernel and userspace; code is only LSU-writable
+  * in the M3 DRAM demand-fetch mode and the instruction-boundary bitmask is pinned
+@@ -82,29 +83,57 @@
+ } __packed;
+ 
+ /*
+- * B2.4: the window (and the JT range [K, K+n)) belong to ONE thread group at a time. The owner
+- * may exec again (its image is replaced); a dead owner's claim is reclaimed; anyone else gets
+- * -EBUSY. (No exit hook exists for a binfmt, hence the liveness check at the next exec.)
++ * B2.7: the window is split into fixed 256 KiB SLOTS (mem_base = 0x700000 + i*0x40000, the
++ * base the program was linked at), so several data-carrying programs can be alive at once --
++ * each thread group owns one slot plus its jump-table entry range [jt_index_base,
++ * jt_index_base+n). Ownership rules as before: the owner may exec again (its slot is
++ * replaced), a dead owner is reclaimed lazily, an overlap with a live owner is -EBUSY.
++ * The heap (B2.6) is clipped to the slot.
+  */
+-static pid_t pvm_uwin_owner;			/* tgid of the program owning the window/JT range, 0 = free */
++#define PVM_USLOT_SIZE		0x40000UL
++#define PVM_USLOTS		4
+ 
+-static bool pvm_uwin_claim(const char *who)
++static struct pvm_uslot {
++	pid_t tgid;			/* 0 = free */
++	u32 base;			/* slot base (mem_base) */
++	u32 jlo, jhi;			/* jump-table entry range [jlo, jhi) */
++} pvm_uslots[PVM_USLOTS];
++
++static bool pvm_tgid_alive(pid_t tgid)
+ {
+-	if (pvm_uwin_owner && pvm_uwin_owner != task_tgid_nr(current)) {
+-		struct task_struct *t;
++	struct task_struct *t;
+ 
+-		rcu_read_lock();
+-		t = pid_task(find_vpid(pvm_uwin_owner), PIDTYPE_TGID);
+-		rcu_read_unlock();
+-		if (t) {
+-			pr_err("binfmt_pvm: '%s': user-data window/JT range owned by tgid %d (B2.4: one such program at a time)\n",
+-			       who, pvm_uwin_owner);
+-			return false;
+-		}
+-		pr_debug("binfmt_pvm: reclaiming the window from dead tgid %d\n", pvm_uwin_owner);
+-	}
+-	pvm_uwin_owner = task_tgid_nr(current);
+-	return true;
++	rcu_read_lock();
++	t = pid_task(find_vpid(tgid), PIDTYPE_TGID);
++	rcu_read_unlock();
++	return t != NULL;
++}
++
++static int pvm_uslot_claim(const char *who, u32 base, u32 jlo, u32 jhi)
++{
++	pid_t me = task_tgid_nr(current);
++	int i, free_i = -1;
++
++	for (i = 0; i < PVM_USLOTS; i++) {
++		struct pvm_uslot *s = &pvm_uslots[i];
++
++		if (s->tgid && (s->tgid == me || !pvm_tgid_alive(s->tgid)))
++			s->tgid = 0;	/* re-exec by the owner / dead owner: reclaim */
++		if (!s->tgid) {
++			if (free_i < 0)
++				free_i = i;
++			continue;
++		}
++		if (base == s->base || (jhi > s->jlo && jlo < s->jhi)) {
++			pr_err("binfmt_pvm: '%s': slot %x / jt [%u,%u) owned by live tgid %d\n",
++			       who, base, jlo, jhi, s->tgid);
++			return -EBUSY;
++		}
++	}
++	if (free_i < 0)
++		return -ENOSPC;
++	pvm_uslots[free_i] = (struct pvm_uslot){ .tgid = me, .base = base, .jlo = jlo, .jhi = jhi };
++	return 0;
+ }
+ 
+ /*
+@@ -219,12 +248,18 @@
+ 		}
+ 		if (h.ro_img > h.ro_tot || h.rw_img > h.rw_tot)
+ 			return -EINVAL;
+-		if ((h.ro_tot && (h.ro_base < PVM_UWIN_LO || (unsigned long)h.ro_base + h.ro_tot > PVM_UWIN_HI)) ||
+-		    (h.rw_tot && (h.rw_base < PVM_UWIN_LO || (unsigned long)h.rw_base + h.rw_tot > PVM_UWIN_HI)) ||
++		if (h.mem_base < PVM_UWIN_LO || h.mem_base >= PVM_UWIN_HI ||
++		    (h.mem_base - PVM_UWIN_LO) % PVM_USLOT_SIZE) {
++			pr_err("binfmt_pvm: '%s' mem_base %x is not a window slot (0x%lx + i*0x%lx)\n",
++			       bprm->filename, h.mem_base, PVM_UWIN_LO, PVM_USLOT_SIZE);
++			return -ENOEXEC;
++		}
++		if ((h.ro_tot && (h.ro_base < h.mem_base || (unsigned long)h.ro_base + h.ro_tot > h.mem_base + PVM_USLOT_SIZE)) ||
++		    (h.rw_tot && (h.rw_base < h.mem_base || (unsigned long)h.rw_base + h.rw_tot > h.mem_base + PVM_USLOT_SIZE)) ||
+ 		    (h.ro_tot && h.rw_tot && h.rw_base < h.ro_base + h.ro_tot)) {
+-			pr_err("binfmt_pvm: '%s' data ro %x+%u rw %x+%u outside the user window [%lx,%lx)\n",
++			pr_err("binfmt_pvm: '%s' data ro %x+%u rw %x+%u outside its slot [%x,%lx)\n",
+ 			       bprm->filename, h.ro_base, h.ro_tot, h.rw_base, h.rw_tot,
+-			       PVM_UWIN_LO, PVM_UWIN_HI);
++			       h.mem_base, h.mem_base + PVM_USLOT_SIZE);
+ 			return -ENOEXEC;
+ 		}
+ 	}
+@@ -246,14 +281,14 @@
+ 				bprm->filename, jt_k);
+ 			has_jt = false;
+ 			jt_n = 0;
+-		} else if (h.jt_index_base != jt_k) {
+-			pr_err("binfmt_pvm: '%s' jump table numbered from %u, kernel has %lu entries -- relink with --jt-index-base %lu\n",
++		} else if (h.jt_index_base < jt_k) {
++			pr_err("binfmt_pvm: '%s' jump table numbered from %u, inside the kernel's %lu entries -- relink with --jt-index-base >= %lu\n",
+ 			       bprm->filename, h.jt_index_base, jt_k, jt_k);
+ 			return -ENOEXEC;
+ 		}
+-		if (has_jt && (jt_k + jt_n) * jt_z > PVM_JT_REGION) {
+-			pr_err("binfmt_pvm: '%s' jump table does not fit (%lu+%lu entries * %lu)\n",
+-			       bprm->filename, jt_k, jt_n, jt_z);
++		if (has_jt && ((unsigned long)h.jt_index_base + jt_n) * jt_z > PVM_JT_REGION) {
++			pr_err("binfmt_pvm: '%s' jump table does not fit (%u+%lu entries * %lu)\n",
++			       bprm->filename, h.jt_index_base, jt_n, jt_z);
+ 			return -ENOEXEC;
+ 		}
+ 	}
+@@ -341,9 +376,12 @@
+ 		}
+ 	}
+ 
+-	if ((has_data || has_jt) && !pvm_uwin_claim(bprm->filename)) {
+-		ret = -EBUSY;
+-		goto out;
++	if (has_data || has_jt) {
++		ret = pvm_uslot_claim(bprm->filename, has_data ? h.mem_base : 0,
++				      has_jt ? h.jt_index_base : 0,
++				      has_jt ? h.jt_index_base + jt_n : 0);
++		if (ret)
++			goto out;
+ 	}
+ 
+ 	ret = begin_new_exec(bprm);
+@@ -388,7 +426,7 @@
+ 	 *     kernel's z bytes and rebased by the program's code offset (BASE). Written through
+ 	 *     the pass-through window (jt_base is a DRAM address); the M3 JT fetch reads DRAM. */
+ 	if (has_jt) {
+-		u8 *dst = (u8 *)(jt_base + jt_k * jt_z);
++		u8 *dst = (u8 *)(jt_base + (unsigned long)h.jt_index_base * jt_z);
+ 		unsigned long i, j;
+ 
+ 		for (i = 0; i < jt_n; i++) {
+@@ -430,7 +468,7 @@
+ 		 * owns, so that IS the heap. Code-only programs get an empty range. */
+ 		current->mm->start_brk  = ALIGN(current->mm->end_data, 16);
+ 		current->mm->brk        = current->mm->start_brk;
+-		current->mm->context.end_brk = PVM_UWIN_HI;
++		current->mm->context.end_brk = h.mem_base + PVM_USLOT_SIZE;	/* B2.7: the heap ends at the slot */
+ 	} else {
+ 		current->mm->start_data = stack_base;
+ 		current->mm->start_brk  = stack_base;
+@@ -441,7 +479,7 @@
+ 	finalize_exec(bprm);
+ 	pr_info("binfmt_pvm: exec '%s' -> code @%lx+%u (BASE %lx, code_len %lu->%lu), data ro %x+%u rw %x+%u, jt +%lu@%lu, argc %d envc %d, entry PVM-pc 0x%lx sp 0x%lx\n",
+ 		bprm->filename, code_base, h.code_size, base, kern_len, new_len,
+-		h.ro_base, h.ro_tot, h.rw_base, h.rw_tot, jt_n, jt_k, bprm->argc, bprm->envc,
++		h.ro_base, h.ro_tot, h.rw_base, h.rw_tot, jt_n, (unsigned long)h.jt_index_base, bprm->argc, bprm->envc,
+ 		base + h.entry_pc, sp);
+ 	start_thread(regs, base + h.entry_pc, sp);
+ 	ret = 0;
