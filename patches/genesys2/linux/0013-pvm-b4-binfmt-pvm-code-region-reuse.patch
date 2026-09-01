@@ -1,0 +1,152 @@
+PVM-CVA6 B4.3: binfmt_pvm -- reclaim dead code appends, guard the jump table
+
+exec kept growing code_len monotonically: every image (code + a rebuilt
+whole-code bitmask) went on top of the previous one, so the 4th
+busybox-sized exec pushed the new bitmask past jt_base and silently
+clobbered the shared jump table (b4v1 on silicon: !F C=2 P=0x269499 -- a
+jump through an overwritten JT entry; b4v2 confirmed the 4th append dies
+regardless of which applet it is).
+
+Give appended CODE regions the same lifecycle as the B2.7 data slots:
+a small table of [base, end) per owner tgid, dead owners reclaimed on
+the next exec (pvm_tgid_alive poll), and the append floor restarts at
+the highest LIVE end instead of the CFG1 code_len. The low placement is
+refused (classic append-on-top fallback) whenever the new code or its
+bitmask would touch the LIVE bitmask at align16(code_len), which only
+moves at the host grow. The bitmask prefix copy handles both layouts
+(the live bitmask covers [0, kern_len) -- more than needed on reuse,
+less on top-append where the dead gap is zeroed). And refuse the exec
+with -ENOMEM if code+bitmask would still reach jt_base, instead of
+corrupting the table.
+
+Proven on Genesys2 2026-09-02 (b4v3): a 7-exec chain (uname, ls, cat,
+interactive hush on the console, uname, echo, hush -c) runs to
+completion; the old kernel died on the 4th.
+
+diff --git a/fs/binfmt_pvm.c b/fs/binfmt_pvm.c
+--- a/fs/binfmt_pvm.c
++++ b/fs/binfmt_pvm.c
+@@ -139,6 +139,53 @@
+ }
+ 
+ /*
++ * B4.3: appended CODE regions get the same lifecycle as the data slots: track
++ * [base, end) per owner tgid, reclaim dead owners on the next exec, and restart
++ * the append floor at the highest live end instead of growing monotonically.
++ * Without this the 4th busybox-sized exec pushes the new bitmask past jt_base
++ * and silently clobbers the shared jump table (b4v1: !F C=2 P=0x269499 -- a
++ * jump through a bitmask-overwritten JT entry into a dead bitmask region).
++ */
++#define PVM_UCODES		8
++static struct pvm_ucode {
++	pid_t tgid;			/* 0 = free */
++	u32 base, end;			/* guest code offsets [base, end) */
++} pvm_ucodes[PVM_UCODES];
++static unsigned long pvm_code_floor;	/* pristine kernel code_len (before the first exec) */
++
++/* reclaim dead/self-owned regions; return the append floor (highest live end) */
++static unsigned long pvm_ucode_floor(void)
++{
++	pid_t me = task_tgid_nr(current);
++	unsigned long top = pvm_code_floor;
++	int i;
++
++	for (i = 0; i < PVM_UCODES; i++) {
++		struct pvm_ucode *s = &pvm_ucodes[i];
++
++		if (s->tgid && (s->tgid == me || !pvm_tgid_alive(s->tgid)))
++			s->tgid = 0;
++		if (s->tgid && s->end > top)
++			top = s->end;
++	}
++	return top;
++}
++
++static int pvm_ucode_claim(unsigned long base, unsigned long end)
++{
++	int i;
++
++	for (i = 0; i < PVM_UCODES; i++) {
++		if (!pvm_ucodes[i].tgid) {
++			pvm_ucodes[i] = (struct pvm_ucode){
++				.tgid = task_tgid_nr(current), .base = base, .end = end };
++			return 0;
++		}
++	}
++	return -ENOSPC;
++}
++
++/*
+  * ecalli PVM_HC_GROW: polkatool lowers the `.insn r 0xb` marker + metadata pointer
+  * into `ecalli <index>`; the host sees mcause=ENV_CALL_M with mtval=index and a0.
+  */
+@@ -319,8 +366,36 @@
+ 	 */
+ 	old_bm        = code_base + ALIGN(kern_len, PVMI_ALIGN);
+ 	kern_bm_bytes = (kern_len + 7) / 8;
+-	base          = ALIGN(ALIGN(kern_len, PVMI_ALIGN) + kern_bm_bytes + PVM_BM_GUARD, PVMI_ALIGN);
+-	new_len       = base + h.code_size;
++	if (!pvm_code_floor)
++		pvm_code_floor = kern_len;	/* first exec: snapshot the pristine kernel */
++	/*
++	 * B4.3 placement: start at the highest LIVE image end (dead appends get reused)
++	 * as long as neither the code nor the new bitmask would touch the LIVE bitmask
++	 * at align16(kern_len); otherwise fall back to the classic append-on-top. The
++	 * live bitmask itself only moves at the host-grow, so it is hard off-limits.
++	 */
++	{
++		unsigned long floor   = pvm_ucode_floor();
++		unsigned long lbm     = ALIGN(kern_len, PVMI_ALIGN);		/* live bitmask, guest offs */
++		unsigned long lbm_end = lbm + kern_bm_bytes + PVM_BM_GUARD;
++		unsigned long nbm_end;
++
++		base    = ALIGN(floor, PVMI_ALIGN);
++		new_len = base + h.code_size;
++		nbm_end = ALIGN(new_len, PVMI_ALIGN) + (new_len + 7) / 8 + PVM_BM_GUARD;
++		if (floor >= kern_len || new_len > lbm ||
++		    (ALIGN(new_len, PVMI_ALIGN) < lbm_end && nbm_end > lbm)) {
++			base    = ALIGN(lbm_end, PVMI_ALIGN);
++			new_len = base + h.code_size;
++			nbm_end = ALIGN(new_len, PVMI_ALIGN) + (new_len + 7) / 8 + PVM_BM_GUARD;
++		}
++		/* the code area ends where the jump table begins (both DRAM addresses) */
++		if (jt_base && code_base + nbm_end > jt_base) {
++			pr_err("binfmt_pvm: '%s' does not fit: code+bitmask would end at %lx, the jump table starts at %lx\n",
++			       bprm->filename, code_base + nbm_end, jt_base);
++			return -ENOMEM;
++		}
++	}
+ 	new_bm        = code_base + ALIGN(new_len, PVMI_ALIGN);
+ 	base_bm_byte  = base / 8;
+ 
+@@ -396,6 +471,12 @@
+ 			goto out;
+ 	}
+ 
++	ret = pvm_ucode_claim(base, new_len);
++	if (ret) {
++		pr_err("binfmt_pvm: '%s': no free code-region entry (%d live)\n",
++		       bprm->filename, PVM_UCODES);
++		goto out;
++	}
+ 	ret = begin_new_exec(bprm);
+ 	if (ret)
+ 		goto out;
+@@ -407,8 +488,15 @@
+ 	/* 1. the program's code, behind the old bitmask (nothing live is touched) */
+ 	memcpy((void *)(code_base + base), code, h.code_size);
+ 	/* 2. the new bitmask, behind the program: kernel bits, zeroed hole, user bits, guard */
+-	memcpy((void *)new_bm, (void *)old_bm, kern_bm_bytes);
+-	memset((void *)(new_bm + kern_bm_bytes), 0, base_bm_byte - kern_bm_bytes);
++	{
++		/* prefix bits [0, base): the live bitmask covers [0, kern_len) -- on a low
++		 * (reuse) placement that is more than we need, on append-on-top it is less
++		 * and the gap (never-executed dead space) is zeroed. */
++		unsigned long avail = min(base_bm_byte, kern_bm_bytes);
++
++		memcpy((void *)new_bm, (void *)old_bm, avail);
++		memset((void *)(new_bm + avail), 0, base_bm_byte - avail);
++	}
+ 	memcpy((void *)(new_bm + base_bm_byte), bm, h.bitmask_size);
+ 	memset((void *)(new_bm + base_bm_byte + h.bitmask_size), 0, PVM_BM_GUARD);
+ 	pr_debug("binfmt_pvm: '%s' appended: code @%lx+%u, bitmask %lx->%lx (+%lu kern, +%u user), asking host to grow code_len %lu->%lu\n",
